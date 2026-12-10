@@ -98,6 +98,8 @@ python scripts/build.py
 
 桌面界面在 `frontend/`，预编译界面在 `ui-qce/`，离线归档模板在 `ui/`。微信读取和导出逻辑位于 `wx4/` 与 `core/`，构建及发布工具集中在 `scripts/`。
 
+源码运行时可选用只读 MCP 查询服务：`python mcp_server.py` 通过 stdio 向 MCP 客户端提供会话列表与消息搜索，不联网、不写库。配置与工具说明见 [MCP 查询](docs/mcp.md)。
+
 [构建指南](docs/build.md) · [贡献指南](.github/CONTRIBUTING.md)
 
 ## 许可证
