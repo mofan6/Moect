@@ -1,0 +1,12 @@
+Package: moect
+Version: 2.0.0
+Architecture: amd64
+Section: utils
+Priority: optional
+Maintainer: Moect <mofan6@users.noreply.github.com>
+Homepage: https://github.com/mofan6/Moect
+Depends: libc6 (>= 2.34), libstdc++6, libgcc-s1, libglib2.0-0t64 | libglib2.0-0, libasound2t64 | libasound2, libdbus-1-3, libegl1, libgl1, libgbm1, libnspr4, libnss3, libfontconfig1, libfreetype6, libx11-6, libxext6, libxcomposite1, libxdamage1, libxfixes3, libxrandr2, libxkbcommon0, libxkbcommon-x11-0, libx11-xcb1, libxcb1, libxcb-dri3-0, libxcb-randr0, libxcb-render0, libxcb-shape0, libxcb-shm0, libxcb-sync1, libxcb-xfixes0, libgssapi-krb5-2, libbrotli1, libzstd1, libudev1, zlib1g, ca-certificates, xdg-utils
+Recommends: fonts-noto-cjk, libwayland-client0, libwayland-cursor0
+Description: Moect offline chat archive browser and exporter
+ Browse and export existing decrypted desktop 4.x backups.
+ Includes the local read-only MoectMCP server and an offline demo.
