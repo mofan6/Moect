@@ -10,8 +10,9 @@ import sqlite3
 from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
-from wx4.reader import Wx4Data, packed_fields, sqlite_text, to_text
+from wx4.reader import Wx4Data, _timestamp, packed_fields, sqlite_text, to_text
 
 DOMAIN = 'AppDomain-com.tencent.xin'
 ACCOUNT_DB = re.compile(r'Documents/([0-9a-f]{32})/DB/(?:MM|message_[0-9]+)\.sqlite', re.I)
@@ -54,7 +55,9 @@ def finder_accounts(root):
         try:
             with info.open('rb') as stream:
                 metadata = plistlib.load(stream)
-        except (ValueError, plistlib.InvalidFileException) as error:
+            if not isinstance(metadata, dict):
+                raise ValueError
+        except (ValueError, plistlib.InvalidFileException, ExpatError) as error:
             raise ValueError('iPhone 备份清单损坏，请检查备份是否完整。') from error
         if metadata.get('IsEncrypted'):
             raise ValueError('这是一份加密的 iPhone 备份。当前支持未加密的 Finder 备份或已解密的 4.x 备份。')
@@ -154,12 +157,16 @@ class FinderData(Wx4Data):
         rows = {}
         for con in self.msg_dbs:
             for table in self.tables_of(con):
-                row = con.execute(f'SELECT create_time, local_type, message_content FROM "{table}" '
-                                  'ORDER BY create_time DESC, local_id DESC LIMIT 1').fetchone()
+                select = f'SELECT create_time, local_type, message_content FROM "{table}" '
+                order = 'ORDER BY create_time DESC, local_id DESC LIMIT 1'
+                row = con.execute(select + order).fetchone()
                 if not row:
                     continue
+                # SQLite sorts damaged text/blob timestamps above every numeric one.
+                if isinstance(row[0], (str, bytes)):
+                    row = con.execute(select + "WHERE typeof(create_time) IN ('integer','real') " + order).fetchone() or row
                 uid = usernames.get(table, 'local-msg:' + table[4:])
-                timestamp = row[0] or 0
+                timestamp = _timestamp(row[0])
                 if uid in rows and rows[uid]['last_time'] >= timestamp:
                     continue
                 display = self.session_display(uid) if table in usernames else '会话 ' + table[4:12]
@@ -172,13 +179,13 @@ class FinderData(Wx4Data):
     def _name2id(self, con):
         return {}
 
-    def _build_msg(self, row, names, session, shard):
+    def _build_msg(self, row, names, session, shard, *, for_export=False):
         direction = row['real_sender_id']
         sender = self.wxid if direction == 0 else session
         if direction != 0 and session.endswith('@chatroom'):
             prefix = to_text(row['message_content'])[:256].split('\n', 1)[0].rstrip('\r')
             sender = prefix[:-1] if re.fullmatch(r'[\w.@-]+:', prefix) else ''
-        return super()._build_msg(row, {direction: sender}, session, shard)
+        return super()._build_msg(row, {direction: sender}, session, shard, for_export=for_export)
 
     def media(self, msg):
         if msg.get('_forward_item') or type(msg.get('local_id')) is not int:

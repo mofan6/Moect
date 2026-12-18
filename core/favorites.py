@@ -444,7 +444,8 @@ def export_favorites(archive,library,payload,folder,assets,progress,cancel,statu
     catalog=FavoriteCatalog(library,archive.data.name_of)
     searching=bool(text(payload.get('query')).strip())
     status('正在筛选待导出的收藏…')
-    total=0 if searching else catalog.count(payload,cancel)
+    total=payload.get('selectedCount',0) if searching else catalog.count(payload,cancel)
+    if type(total) is not int or total < 0:raise ValueError('收藏选择无效')
     if not total and not searching:
         raise ValueError('所选范围没有可导出的收藏，请刷新后重新选择。')
     profile=archive.profile()
@@ -521,6 +522,8 @@ def export_favorites(archive,library,payload,folder,assets,progress,cancel,statu
         data['resource_summary']=dict(store.stats)
     cancel()
     if not count:raise ValueError('所选范围没有可导出的收藏，请刷新后重新选择。')
+    if payload.get('selectedCount', count) != count:
+        raise ValueError('收藏列表已变化，请刷新后重新选择。')
     progress(count,count)
     status('正在写入收藏归档…')
     faces.write(folder)

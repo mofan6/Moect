@@ -199,9 +199,10 @@ def export_stickers(archive,library,payload,folder,assets,progress,cancel,status
 
 
 class MomentResources:
-    def __init__(self,resources,cache=None,index_seconds=None,max_image_bytes=64*1024*1024):
+    def __init__(self,resources,cache=None,index_seconds=None,max_image_bytes=64*1024*1024,*,wanted_hashes=None):
         self.resources=resources;self.index=None;self.cache=Path(cache).resolve() if cache else None;self.cached={}
         self.index_seconds=index_seconds;self.max_image_bytes=max_image_bytes
+        self.wanted_hashes=wanted_hashes
         self.key_samples=None;self.last_failure=None
         self.source=None
         self.dat_lock=threading.Lock()
@@ -253,17 +254,22 @@ class MomentResources:
                     for directory,dirs,files in os.walk(base,followlinks=False):
                         if time.monotonic()>=deadline:break
                         self.resources.cancel();dirs[:]=[n for n in dirs if not (Path(directory)/n).is_symlink()]
+                        prefix=os.path.basename(directory).lower()
                         for name in files:
                             if time.monotonic()>=deadline:break
+                            stem=os.path.splitext(name)[0].lower()
+                            digest=stem if len(stem)==32 else prefix+stem
+                            # Previews only need this page. Avoid filesystem calls for unrelated files.
+                            if self.wanted_hashes is not None and digest not in self.wanted_hashes:continue
+                            if not HASH.fullmatch(digest):continue
                             p=Path(directory)/name
-                            stem=p.stem.lower()
-                            digest=stem if HASH.fullmatch(stem) else (p.parent.name+stem).lower()
-                            if HASH.fullmatch(digest) and not p.is_symlink() and p.resolve().is_relative_to(account):
+                            if not p.is_symlink() and p.resolve().is_relative_to(account):
                                 index.setdefault(digest,[]).append(p)
             self.index=index
             return index
 
     def local_candidates(self,hints):
+        if not hints.get('hashes'):return []
         index=(self.source or self)._local_index()
         result=[]
         for digest in hints.get('hashes',[]):
@@ -382,10 +388,11 @@ class MomentResources:
         store.stats['missing']+=1;return {'kind':kind,'status':'missing','resources':[]}
 
 
-def _local_moment_resolver(resources, library, *, index_seconds, max_image_bytes):
+def _local_moment_resolver(resources, library, images, *, index_seconds, max_image_bytes):
     resources.keys.scan_remaining = 0  # Previews reuse saved keys and never scan the process.
     return MomentResources(resources, Path(library.get('assets_root') or library['root'])/'preview',
-                           index_seconds=index_seconds, max_image_bytes=max_image_bytes)
+                           index_seconds=index_seconds, max_image_bytes=max_image_bytes,
+                           wanted_hashes={h for image in images for h in image['_media'].get('hashes',())})
 
 
 def local_moments_previews(archive,library,posts):
@@ -399,11 +406,11 @@ def local_moments_previews(archive,library,posts):
     scope=str(Path(library.get('account_dir') or library['root']).resolve())
     with tempfile.TemporaryDirectory(prefix='moect-moments-preview-') as temporary:
         resources=ResourceStore(archive.data,'',Path(temporary),options={'includeAvatars':False})
-        resolver=_local_moment_resolver(resources,library,index_seconds=2,max_image_bytes=8*1024*1024)
         try:
+            images=(m for post in posts for m in post['media'][:9] if m['kind']=='image')
+            resolver=_local_moment_resolver(resources,library,images,index_seconds=2,max_image_bytes=8*1024*1024)
             for post in posts:
-                item=moment_preview(post,archive.data.name_of);item['thumbnails']=[];item['thumbnail_refs']=[];item['media_status']=[]
-                item['image_count']=sum(m['kind']=='image' for m in post['media'][:9])
+                item=moment_preview(post,archive.data.name_of)
                 for index, media in enumerate(post['media'][:9]):
                     if media['kind']!='image':continue
                     media_key=MomentResources.media_key(media)
@@ -433,7 +440,7 @@ def local_moments_previews(archive,library,posts):
                     except (OSError,ValueError):pass
                     if blob:
                         item['thumbnails'].append('data:image/jpeg;base64,'+base64.b64encode(blob).decode())
-                        item['thumbnail_refs'].append({'row':post['_row_id'],'index':index,'key':media_key})
+                        item['thumbnail_refs'].append({'locator':post['_key'],'row':post['_row_id'],'index':index,'key':media_key})
                 previews.append(item)
         finally:resources.close()
     return previews
@@ -442,14 +449,23 @@ def local_moments_previews(archive,library,posts):
 def local_moment_image(archive, library, payload, cancel):
     """Resolve the selected thumbnail's matching full-size source from this snapshot."""
     from .media_preview import image_response
-    row_id, index, key = payload.get('row'), payload.get('index'), payload.get('key')
-    digits = row_id.removeprefix('-') if isinstance(row_id, str) else ''
-    if (len(digits)>20 or not digits.isascii() or not digits.isdecimal() or type(index) is not int or not 0<=index<9
-            or not isinstance(key,str) or len(key)!=64):
+    index, key = payload.get('index'), payload.get('key')
+    if type(index) is not int or not 0<=index<9 or not isinstance(key,str) or len(key)!=64:
         raise ValueError('朋友圈图片定位无效。')
 
     catalog = MomentsCatalog(library, archive.data.wxid, 'timeline')
-    with closing(catalog.posts(cancel, row_id=row_id)) as posts:
+    if 'locator' in payload:
+        locator = payload['locator']
+        if not catalog.valid_key(locator):
+            raise ValueError('朋友圈图片定位无效。')
+        location = {'keys': {locator}}
+    else:  # Older previews referenced the original tid only.
+        row_id = payload.get('row')
+        digits = row_id.removeprefix('-') if isinstance(row_id, str) else ''
+        if len(digits)>20 or not digits.isascii() or not digits.isdecimal():
+            raise ValueError('朋友圈图片定位无效。')
+        location = {'row_id': row_id}
+    with closing(catalog.posts(cancel, **location)) as posts:
         for post in posts:
             if index >= len(post['media']):
                 continue
@@ -463,7 +479,7 @@ def local_moment_image(archive, library, payload, cancel):
     with tempfile.TemporaryDirectory(prefix='moect-moments-image-') as temporary:
         folder = Path(temporary).resolve()
         with closing(ResourceStore(archive.data,'',folder,cancel,options={'includeAvatars':False})) as resources:
-            resolver = _local_moment_resolver(resources,library,index_seconds=4,max_image_bytes=limit)
+            resolver = _local_moment_resolver(resources,library,[media],index_seconds=4,max_image_bytes=limit)
             resolved = resolver.resolve(media,True,False,allow_thumbnail=False)
             for resource in resolved['resources']:
                 cancel()
@@ -492,8 +508,13 @@ def export_moments(archive,library,payload,folder,assets,progress,cancel,status)
     data=metadata(name,'moments',profile);data.update(items=[],scope=selection,theme=archive_theme(payload.get('_theme')),filters={k:payload[k] for k in ('start','end') if payload.get(k)},
         notice='范围：'+selection['label']+'。包含本次已整理的可访问动态、评论和点赞；微信权限和资源有效期可能使结果不完整。HTML 内可按作者和时间继续筛选本次归档。')
     status('正在筛选待导出的朋友圈…')
-    with closing(catalog.posts(cancel,start=payload.get('_start'),end=payload.get('_end'))) as source:
+    keys, excluded = catalog.selection(payload)
+    start, end = payload.get('_start'), payload.get('_end')
+    with closing(catalog.posts(cancel,start=start,end=end,keys=keys,exclude=excluded)) as source:
         posts=deque(source)
+    if 'momentRevision' in payload and (len(posts) != payload['selectedCount']
+            or catalog.revision(start,end) != payload['momentRevision']):
+        raise ValueError(catalog.STALE)
     if not catalog.available:raise ValueError('尚无可读取的朋友圈数据库。请先在微信浏览朋友圈，再刷新资源快照。')
     if not posts:raise ValueError('本机尚未缓存所选范围和时间段的朋友圈。请在微信浏览相应时间线或账号主页，再刷新资源快照。')
     total=len(posts)

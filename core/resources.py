@@ -9,6 +9,7 @@ import re
 import sqlite3
 import ssl
 import sys
+import stat
 import tempfile
 import threading
 import time
@@ -17,7 +18,7 @@ import urllib.request
 import urllib.error
 from itertools import chain
 from contextlib import ExitStack, closing
-from functools import cached_property
+from functools import cached_property, lru_cache, partial
 from pathlib import Path
 from urllib.parse import urlparse
 from .avatars import AvatarStore,image_type
@@ -29,9 +30,12 @@ from wx4.game_emojis import describe_game,from_hash
 from .game_emojis import game_image
 from wx4.forward import build_forward
 from .export_options import RESOURCE_TYPES,export_preferences,is_system_message
-from .streaming import json_line
+from .streaming import json_line, write_payload
 
 HASH=re.compile(r'(?i)(?<![a-f0-9])[a-f0-9]{32}(?![a-f0-9])')
+# Start once per run of filename characters; long packed fields can contain no extension.
+FILE_CHARS = r'[\w\-.\u4e00-\u9fff ()]'
+FILENAME = re.compile(rf'(?<!{FILE_CHARS}){FILE_CHARS}+\.(?:mp4|mov|mkv|webm|jpg|jpeg|png|gif|webp|pic|dat|pdf|docx?|xlsx?|pptx?|zip|txt|silk|mp3)', re.I)
 FILE_INDEX = """
     CREATE TABLE files (name TEXT,stem TEXT,path TEXT,scoped INTEGER,modified REAL);
     CREATE INDEX by_name ON files(name);
@@ -80,28 +84,43 @@ def media_index_rows(bases, cancel, *, forward=False):
         if allowed in seen:
             continue
         seen.add(allowed)
-        for root, dirs, files in os.walk(allowed, followlinks=False):
+        pending = [allowed]
+        while pending:
             cancel()
-            directory = Path(root)
-            dirs[:] = [d for d in dirs if not (directory/d).is_symlink()]
-            for name in files:
-                path = directory/name
-                suffix = path.suffix.lower()
-                if forward:
-                    if not remaining or time.monotonic() >= deadline:
-                        return
-                    remaining -= 1
-                    if suffix not in FORWARD_EXTENSIONS:
-                        continue
-                elif suffix in INDEX_EXCLUSIONS:
-                    continue
-                if path.is_symlink() or not path.resolve().is_relative_to(allowed):
-                    continue
-                try:
-                    modified = path.stat().st_mtime
-                except OSError:
-                    continue
-                yield name.casefold(), path.stem.casefold(), str(path), scoped, modified
+            directory = pending.pop()
+            children = []
+            try:
+                # DirEntry reuses the metadata returned by Windows directory enumeration.
+                # Never traverse symlinks or junctions into unrelated directories.
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if stat.S_ISLNK(info.st_mode):
+                            continue
+                        reparse = getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        if reparse and not Path(entry.path).resolve().is_relative_to(allowed):
+                            continue
+                        if stat.S_ISDIR(info.st_mode):
+                            if not reparse:
+                                children.append(entry.path)
+                            continue
+                        if not stat.S_ISREG(info.st_mode):
+                            continue
+                        if forward:
+                            if not remaining or time.monotonic() >= deadline:
+                                return
+                            remaining -= 1
+                        name = entry.name.casefold()
+                        stem, suffix = os.path.splitext(name)
+                        if (forward and suffix not in FORWARD_EXTENSIONS) or (not forward and suffix in INDEX_EXCLUSIONS):
+                            continue
+                        yield name, stem, entry.path, scoped, info.st_mtime
+            except OSError:
+                continue
+            pending.extend(reversed(children))
 
 
 class BatchMediaIndex:
@@ -128,7 +147,7 @@ class BatchMediaIndex:
 
 
 class ResourceStore:
-    def __init__(self,data,session,destination,cancel=lambda:None,status=None,options=None,preview=False, *, remote_media=True, batch_media=None, report=True, media_folder='resources'):
+    def __init__(self,data,session,destination,cancel=lambda:None,status=None,options=None,preview=False, *, remote_media=True, batch_media=None, report=True, media_folder='resources', write=write_payload):
         self.data=data;self.session=session;self.out=Path(destination);self.cancel=cancel
         self.preview=preview;self.retry=False;self.sticker_decoder=None
         self.preview_flac = False
@@ -136,6 +155,10 @@ class ResourceStore:
         self.remote_media = remote_media
         self.skipped=set(self.preferences['skip_resource_types'])
         self.avatars=AvatarStore.for_archive(data)
+        self._avatar = lru_cache(maxsize=2048)(partial(self.avatars.export, folder=self.out, download=remote_media))
+        self._media_dirs = set()
+        self._saved_images = {}
+        self._write = write
         self.batch_media = batch_media
         self.media_folder = media_folder
         self.file_tables = ['main.files']
@@ -216,6 +239,7 @@ class ResourceStore:
     def _index_refs(self):
         if self.refs_indexed:return
         self.refs_indexed=True
+        self.has_refs=False
         for rel,con in self.data._conns.items():
             if not con or 'resource' not in rel.lower():continue
             tables=self.data.tables_of(con)
@@ -228,7 +252,7 @@ class ResourceStore:
                 user=cols.get('user_name') or cols.get('username')
                 if user:
                     for row in con.execute('SELECT rowid FROM '+quoted_identifier(mapping)+' WHERE '+quoted_identifier(user)+'=?',(self.session,)):
-                        chat_ids.add(str(row[0]))
+                        chat_ids.update((row[0], str(row[0])))
             for table in tables:
                 q=quoted_identifier
                 cols={r[1].lower().replace('_',''):r[1] for r in con.execute('PRAGMA table_info('+q(table)+')')}
@@ -242,12 +266,13 @@ class ResourceStore:
                 sql = 'SELECT * FROM '+q(table)
                 params = ()
                 if chat:
+                    # Bind both types to preserve untyped older shards and allow indexed lookups.
                     params = tuple(chat_ids)
-                    # Older shards can store the same chat ID as integer or text.
-                    sql += ' WHERE CAST('+q(chat)+' AS TEXT) IN ('+','.join('?' for _ in params)+')'
+                    sql += ' WHERE '+q(chat)+' IN ('+','.join('?' for _ in params)+')'
                 for row in con.execute(sql, params):
                     self.cancel()
                     if chat and str(row[chat]) not in chat_ids:continue
+                    self.has_refs=True
                     text='\n'.join(reference_text(v) for v in row if isinstance(v,(bytes,str)))
                     self.index.execute('INSERT INTO refs VALUES (?,?,?,?,?)',
                         (str(row[server]) if server and row[server] else None,
@@ -259,7 +284,9 @@ class ResourceStore:
     def _source(self,msg):
         source=msg.get('_resource_source') or msg.get('content','')
         if msg.get('_forward_item'):return source
-        self._index_refs();rows=[]
+        self._index_refs()
+        if not self.has_refs:return source
+        rows=[]
         server=str(msg.get('server_id') or '')
         if server and server!='0':
             rows=list(self.index.execute('SELECT source FROM refs WHERE server=? ORDER BY ctime DESC LIMIT 8',(server,)))
@@ -278,28 +305,33 @@ class ResourceStore:
         hints=msg.get('_media') or {};values=list(hints.get('hashes') or [])
         values+=HASH.findall(source);values+=hints.get('paths') or []
         if msg.get('extra',{}).get('filename'):values.append(msg['extra']['filename'])
-        values+=re.findall(r'[\w\-.\u4e00-\u9fff ()]+\.(?:mp4|mov|mkv|webm|jpg|jpeg|png|gif|webp|pic|dat|pdf|docx?|xlsx?|pptx?|zip|txt|silk|mp3)',source,re.I)
+        values+=FILENAME.findall(source)
         if not values:
             return []
         self._index()
-        matches_sql=f'SELECT path,scoped FROM ({self._files()}) WHERE name=? OR stem=? ORDER BY scoped DESC,path'
-        found=[];kind=msg.get('kind')
+        paths={};kind=msg.get('kind')
+        expected=Path(msg.get('extra',{}).get('filename') or '').suffix.lower()
         for value in dict.fromkeys(values):
             name=Path(str(value).replace(chr(92),'/')).name.casefold()
-            tokens = [name]
             if HASH.fullmatch(name):
-                suffixes = ('_h', '_t', '.h', '.t', '_hd', '.hd', '_thumb', '.thumb') if kind in ('image', 'emoji') else ('_h', '_t')
-                tokens.extend(name + suffix for suffix in suffixes)
-            for token in tokens:
-                matches=list(self.index.execute(matches_sql,(token,token)))
-                if len(matches)>1 and not HASH.fullmatch(name) and not any(s for _,s in matches):continue
-                for path,_ in matches:
-                    p=Path(path);ext=p.suffix.lower()
-                    if kind in ('image','emoji') and ext not in ('','.dat','.pic','.thumb','.jpg','.jpeg','.png','.gif','.webp','.bmp','.wxgf'):continue
-                    if kind=='video' and ext not in ('.mp4','.mov','.m4v','.avi','.mkv','.webm'):continue
-                    expected=Path(msg.get('extra',{}).get('filename') or '').suffix.lower()
-                    if kind=='file' and expected and ext!=expected and ext in ('.jpg','.jpeg','.png','.gif','.webp','.bmp'):continue
-                    if p not in found:found.append(p)
+                suffixes = ('', '_h', '_t', '.h', '.t', '_hd', '.hd', '_thumb', '.thumb') if kind in ('image', 'emoji') else ('', '_h', '_t')
+                # One indexed query per digest, retaining suffix, scope and path priority.
+                terms = ','.join(f'({i},?)' for i in range(len(suffixes)))
+                lookups = ' UNION ALL '.join(
+                    f'SELECT ord,path,scoped FROM terms CROSS JOIN {table} f ON f.name=t OR f.stem=t'
+                    for table in self.file_tables)
+                matches = self.index.execute(f'WITH terms(ord,t) AS (VALUES {terms}) {lookups} ORDER BY ord,scoped DESC,path',
+                                             tuple(name+s for s in suffixes))
+            else:
+                matches=list(self.index.execute(f'SELECT 0,path,scoped FROM ({self._files()}) WHERE name=? OR stem=? ORDER BY scoped DESC,path',(name,name)))
+                if len(matches)>1 and not any(s for _,_,s in matches):continue
+            for _,path,_ in matches:
+                p=Path(path);ext=p.suffix.lower()
+                if kind in ('image','emoji') and ext not in ('','.dat','.pic','.thumb','.jpg','.jpeg','.png','.gif','.webp','.bmp','.wxgf'):continue
+                if kind=='video' and ext not in ('.mp4','.mov','.m4v','.avi','.mkv','.webm'):continue
+                if kind=='file' and expected and ext!=expected and ext in ('.jpg','.jpeg','.png','.gif','.webp','.bmp'):continue
+                paths[p]=None
+        found=list(paths)
         # Prefer the downloaded HD original, then the normal original, then a
         # thumbnail. Never let a successful thumbnail hide an available original.
         if kind in ('image','emoji'):
@@ -325,21 +357,23 @@ class ResourceStore:
             identity = hashlib.sha256(identity_source.encode()).hexdigest()[:24]
             media_extension = ext
         dest=self.out/self.media_folder/category/(identity+media_extension)
-        dest.parent.mkdir(parents=True,exist_ok=True)
-        if not dest.exists():
-            if blob is not None:dest.write_bytes(blob)
-            else:
-                temporary = dest.with_name(dest.name + '.' + uuid.uuid4().hex + '.part')
-                try:
-                    with read_cached(open, source, 'rb') as src, temporary.open('wb') as out:
-                        while True:
-                            self.cancel()
-                            chunk = read_cached(src.read, 1024*1024)
-                            if not chunk:break
-                            out.write(chunk)
-                    os.replace(temporary, dest)
-                finally:
-                    temporary.unlink(missing_ok=True)
+        if dest.parent not in self._media_dirs:
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            self._media_dirs.add(dest.parent)
+        if blob is not None:
+            self._write(dest, blob, media=True)
+        elif not dest.exists():
+            temporary = dest.with_name(dest.name + '.' + uuid.uuid4().hex + '.part')
+            try:
+                with read_cached(open, source, 'rb') as src, temporary.open('wb') as out:
+                    while True:
+                        self.cancel()
+                        chunk = read_cached(src.read, 1024*1024)
+                        if not chunk:break
+                        out.write(chunk)
+                os.replace(temporary, dest)
+            finally:
+                temporary.unlink(missing_ok=True)
         self.stats[status]+=1
         name=Path(source).stem+ext if extension else Path(source).name
         return {'kind':category,'path':dest.relative_to(self.out).as_posix(),'name':name,'status':status,'role':role}
@@ -542,9 +576,13 @@ class ResourceStore:
         self.cancel()
         if depth==0:self.forward_remaining=5000
         msg=dict(msg);msg['extra']=dict(msg.get('extra') or {})
-        msg['avatar']=self.avatars.export(msg.get('sender_wxid',''),self.out,download=self.remote_media) if self.preferences['include_avatars'] else ''
+        msg['avatar']=self._avatar(msg.get('sender_wxid','')) if self.preferences['include_avatars'] else ''
         if self.preferences['include_avatars'] and not msg['avatar'] and msg.get('_forward_item'):msg['avatar']=self._forward_avatar(msg)
-        kind=msg.get('kind');resources=[];fallback=None;image_diagnostics={};fallback_diagnostics={}
+        kind=msg.get('kind')
+        if kind=='text' and not msg.get('_media'):
+            msg['resources']=[]
+            return msg
+        resources=[];fallback=None;image_diagnostics={};fallback_diagnostics={}
         category={'image':'image','emoji':'image','video':'video','voice':'audio','file':'file'}.get(kind)
         skip=category in self.skipped
         skip_all=self.skipped==set(RESOURCE_TYPES)
@@ -606,19 +644,34 @@ class ResourceStore:
                 self.cancel()
                 try:
                     if kind in ('image','emoji'):
-                        if read_cached(source.stat).st_size>128*1024*1024:continue
+                        info=read_cached(source.stat)
+                        if info.st_size>128*1024*1024:continue
+                        thumb=suffix == '.pic_thum' or thumbnail_candidate(source,msg.get('_media') or {})
+                        # Repeated images share an output, but each message needs its own
+                        # mutable paths and resource counts. Never cache failures or file bytes.
+                        stamp=(source,info.st_size,info.st_mtime_ns,info.st_ino,thumb)
+                        saved=self._saved_images.get(stamp)
+                        if saved:
+                            items,image_diagnostics=saved
+                            resources.extend(map(dict,items))
+                            self.stats['available']+=len(items)
+                            break
                         raw=read_cached(source.read_bytes)
                         decoded=self.keys.decode(raw,source,self._dat_paths(),(msg.get('_media') or {}).get('keys') or [])
                         image=self.keys.rendered or (self.codec.image(decoded) if decoded else None)
                         if image:
-                            thumb=suffix == '.pic_thum' or thumbnail_candidate(source,msg.get('_media') or {})
+                            first=len(resources)
                             resource=self._copy(source,'image',image,'.'+image_type(image)[0],role='thumbnail' if thumb else 'main')
                             resource['quality']='thumbnail' if thumb else 'original'
                             resources.append(resource)
                             if decoded and decoded.startswith(b'wxgf'):
                                 original=self._copy(source,'original',decoded,'.wxgf',role='original')
                                 original['name']='已解密的微信原图.wxgf';resources.append(original)
-                            image_diagnostics=dict(self.keys.diagnostics);break
+                            image_diagnostics=dict(self.keys.diagnostics)
+                            if not self.preview:
+                                if len(self._saved_images)>=512:self._saved_images.clear()
+                                self._saved_images[stamp]=([dict(item) for item in resources[first:]],image_diagnostics)
+                            break
                         status='encrypted' if self.keys.reason in ('aes_key_unavailable','xor_unresolved','encrypted_media_unresolved') else 'unsupported' if decoded and decoded.startswith(b'wxgf') else 'corrupt'
                         if fallback is None:
                             fallback=(source,status);fallback_diagnostics={**self.keys.diagnostics,'reason':self.keys.reason}

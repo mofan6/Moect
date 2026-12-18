@@ -1,7 +1,8 @@
 // Ported from QCE qce-v4-tool/app/page.tsx TASKS and OVERVIEW rows (GPL-3.0).
 import {useEffect,useState} from 'react'
 import * as Popover from '@radix-ui/react-popover'
-import {ChevronDown,CircleHelp,FolderOpen,FileText,Trash2,Square,FileSearch} from 'lucide-react'
+import {ChevronDown,CircleHelp,FolderOpen,FileText,Trash2,Square,FileSearch,RefreshCw} from 'lucide-react'
+import type {OpenIncremental} from './IncrementalExportDialog'
 import {formatBytes} from './formatBytes'
 import {Button} from '@/components/ui/button'
 import {Badge} from '@/components/ui/badge'
@@ -9,6 +10,7 @@ import {Progress} from '@/components/ui/progress'
 import {Tooltip,TooltipContent,TooltipTrigger} from '@/components/ui/tooltip'
 import {call,isMac} from './native'
 
+export const TASK_PROGRESS_MS=400
 const active=(s:string)=>s==='running'||s==='queued'
 const names:Record<string,string>={queued:'等待中',running:'进行中',completed:'已完成',failed:'失败',cancelled:'已取消',interrupted:'已中断',discarded:'未保存',no_match:'无匹配消息'}
 const date=(s:any)=>s?new Date(typeof s==='number'?s*1000:s.replace(' ','T')).toLocaleDateString('zh-CN'):''
@@ -72,7 +74,7 @@ function BatchSessionProgress({id,status,panelId}:{id:string;status:string;panel
    }finally{pending=false}
   }
   void refresh()
-  const timer=active(status)?window.setInterval(refresh,1200):undefined
+  const timer=status==='running'?window.setInterval(refresh,TASK_PROGRESS_MS):undefined
   return()=>{stopped=true;window.clearInterval(timer)}
  },[id,offset,status])
  const data=page?.offset===offset?page.data:null
@@ -109,7 +111,9 @@ function BatchSessionProgress({id,status,panelId}:{id:string;status:string;panel
  </div>
 }
 
-export function TaskRow({task:t,compact=false,onAction,onDelete}:{task:any,compact?:boolean,onAction:(action:string,id:string)=>void,onDelete:(task:any)=>void}){
+const taskAction = {size:'sm', variant:'ghost', className:'h-8 w-8 rounded-full p-0'} as const
+
+export function TaskRow({task:t,compact=false,onAction,onDelete,onIncremental}:{task:any,compact?:boolean,onAction:(action:string,id:string)=>void,onDelete:(task:any)=>void,onIncremental?:OpenIncremental}){
  const [expanded,setExpanded]=useState(false)
  const panelId='batch-progress-'+t.id
  const unit=t.category==='stickers'?'张表情':t.category==='moments'?'条朋友圈':t.category==='favorites'?'条收藏':compact?'条':'条消息'
@@ -154,12 +158,15 @@ export function TaskRow({task:t,compact=false,onAction,onDelete}:{task:any,compa
    </div>
    <div className={compact?'flex items-center gap-3 text-xs text-muted-foreground':'mt-0.5 flex flex-wrap items-center gap-3 text-xs text-muted-foreground/50'}>{metadata}</div>
    {active(t.status)&&<div className="mt-1.5 flex items-center gap-2"><Progress value={t.progress} className="h-1.5 rounded-full flex-1 max-w-[240px]"/><span className="text-xs font-medium text-muted-foreground/50 tabular-nums">{t.progress}%</span></div>}
-   {(!compact&&(t.kind!=='export'||t.status==='failed'||active(t.status)||t.session_total>1))&&<div className={'mt-1.5 text-xs '+(t.status==='failed'?'text-red-600':t.session_failed?'text-amber-700 dark:text-amber-400':'text-muted-foreground/50')}>{t.detail}</div>}
+   {(!compact&&(t.kind!=='export'||t.status==='failed'||active(t.status)||t.session_total>1||t.added>0))&&<div className={'mt-1.5 text-xs '+(t.status==='failed'?'text-red-600':t.session_failed?'text-amber-700 dark:text-amber-400':'text-muted-foreground/50')}>{t.detail}</div>}
   </div>
   <div className="ml-3 flex items-center gap-1.5 flex-shrink-0">
-   {t.status==='failed'&&<Button size="sm" variant="ghost" className="h-8 w-8 rounded-full p-0" title="导出此任务的诊断信息" onClick={()=>onAction('choose_diagnostics',t.id)}><FileSearch className="w-4 h-4"/></Button>}
-   {active(t.status)&&<Button size="sm" variant="ghost" className="h-8 w-8 rounded-full p-0" title="停止" onClick={()=>onAction('cancel',t.id)}><Square className="w-4 h-4"/></Button>}
-   {t.status==='completed'&&t.kind==='export'&&<><Button size="sm" variant="ghost" className="h-8 w-8 rounded-full p-0" title="打开文件位置" onClick={()=>onAction('open_task_folder',t.id)}><FolderOpen className="w-4 h-4"/></Button><Button size="sm" variant="ghost" className="h-8 w-8 rounded-full p-0" title={openLabel} aria-label={openLabel} onClick={()=>onAction('open_export',t.id)}><FileText className="w-4 h-4" aria-hidden="true"/></Button></>}
+   {t.status==='completed'&&t.incremental===true&&onIncremental&&
+    <Button {...taskAction} aria-label="增量更新" title="增量更新"
+     onClick={event=>onIncremental(event,t.id)}><RefreshCw className="w-4 h-4" aria-hidden="true"/></Button>}
+   {t.status==='failed'&&<Button {...taskAction} title="导出此任务的诊断信息" onClick={()=>onAction('choose_diagnostics',t.id)}><FileSearch className="w-4 h-4"/></Button>}
+   {active(t.status)&&<Button {...taskAction} title="停止" onClick={()=>onAction('cancel',t.id)}><Square className="w-4 h-4"/></Button>}
+   {t.status==='completed'&&t.kind==='export'&&<><Button {...taskAction} title="打开文件位置" onClick={()=>onAction('open_task_folder',t.id)}><FolderOpen className="w-4 h-4"/></Button><Button {...taskAction} title={openLabel} aria-label={openLabel} onClick={()=>onAction('open_export',t.id)}><FileText className="w-4 h-4" aria-hidden="true"/></Button></>}
    {!compact&&!active(t.status)&&<Button size="sm" variant="ghost" className="h-8 w-8 rounded-full p-0 text-muted-foreground/50 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30" title="删除记录" onClick={()=>onDelete(t)}><Trash2 className="w-4 h-4"/></Button>}
   </div>
  </div>

@@ -2,8 +2,9 @@
 
 import hashlib
 import json
+import re
 import sqlite3
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -25,6 +26,7 @@ MESSAGE_COLUMNS = """local_id INTEGER PRIMARY KEY, server_id TEXT, sort_seq INTE
 MEDIA_TYPES = {'image': (3, 'image'), 'emoji': (3, 'image'), 'voice': (34, 'audio'),
                'video': (43, 'video'), 'file': (49, 'file')}
 ARCHIVE_NAME = 'chatlog.db'
+LINK_INDEX = '.sqlite-media-links.jsonl'
 CHATLOG_TEXT_BYTES = 1024**2
 CHATLOG_MEDIA_FILE_BYTES = 128 * 1024**2
 CHATLOG_MEDIA_BATCH_BYTES = 512 * 1024**2
@@ -64,12 +66,27 @@ def message_body(message, readable_text):
     return 1, readable_text(message)
 
 
+def embedded_links(message, body, readable_text):
+    # Mark only generated paths, preserving character offsets even in indented quotes.
+    # Literal copies in user text are identical in both renderings and stay untouched.
+    paths = []
+
+    def mark(path):
+        paths.append(path)
+        return '!' + path[1:]
+
+    marked = readable_text(message, path_format=mark)
+    offsets = (m.start() for m in re.finditer('media/', body) if marked[m.start()] == '!')
+    return list(zip(offsets, paths, strict=True))
+
+
 def write_sqlite_session(path, session, records, readable_text, progress, cancel):
     """A separate database per worker keeps SQLite writes independent."""
     username = session['username']
     table = message_table(username)
     count, latest = 0, None
-    with closing(sqlite3.connect(path)) as db, db:
+    links = None
+    with closing(sqlite3.connect(path)) as db, db, ExitStack() as files:
         db.executescript(SCHEMA + f'CREATE TABLE {table} ({MESSAGE_COLUMNS});')
         db.execute('INSERT INTO contact VALUES (?, ?)', (username, session['display']))
         senders = {}
@@ -82,6 +99,12 @@ def write_sqlite_session(path, session, records, readable_text, progress, cancel
                 db.execute('INSERT INTO contact VALUES (?, ?)', (sender, message.get('sender') or sender))
                 senders[sender] = db.execute('INSERT INTO Name2Id VALUES (?)', (sender,)).lastrowid
             message_type, body = message_body(message, readable_text)
+            if message_type == 1 and 'media/' in body:
+                references = embedded_links(message, body, readable_text)
+                if references:
+                    if links is None:
+                        links = files.enter_context((path.parent/LINK_INDEX).open('w', encoding='utf-8'))
+                    links.write(json_line([username, count, references]))
             visible, full = preview_large_body(body)
             latest = message['create_time']
             db.execute(f'INSERT INTO {table} VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
@@ -115,7 +138,7 @@ def merge_sqlite_exports(folder, records, cancel):
             return 1
         return 0
 
-    with closing(sqlite3.connect(path.as_uri(), uri=True)) as db, (folder/'resource-report.jsonl').open('wb') as report:
+    with closing(sqlite3.connect(path.as_uri(), uri=True)) as db:
         db.executescript(SCHEMA)
         db.set_progress_handler(sqlite_cancel, 10000)
         for record in records:
@@ -144,15 +167,17 @@ def merge_sqlite_exports(folder, records, cancel):
                 raise
             finally:
                 db.execute('DETACH DATABASE fragment')
-            session_report = source.parent/'resource-report.jsonl'
-            if session_report.is_file():
-                with session_report.open('rb') as rows:
+            for name in ('resource-report.jsonl', LINK_INDEX):
+                session_report = source.parent/name
+                if not session_report.is_file():
+                    continue
+                with session_report.open('rb') as rows, (folder/name).open('ab') as report:
                     while chunk := rows.read(1024 * 1024):
                         cancel()
                         report.write(chunk)
-            for media_file in (source.parent/'media').rglob('*'):
-                cancel()
-                if media_file.is_file():
+            media = source.parent/'media'
+            if media.is_dir():
+                for media_file, _ in archive_files(media, cancel):
                     destination = folder/media_file.relative_to(source.parent)
                     if not destination.exists():
                         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -164,7 +189,9 @@ def arrange_sqlite_media(folder, cancel):
     """Use Chatlog Web's folder limits, with standalone files outside its import folders."""
     folder = folder.resolve()
     media = folder/'media'
+    links = folder/LINK_INDEX
     if not media.is_dir():
+        links.unlink(missing_ok=True)
         return
     attachable, standalone = [], []
     for path, size in archive_files(media, cancel):
@@ -199,6 +226,26 @@ def arrange_sqlite_media(folder, cancel):
             directory.rmdir()
     if not any(media.iterdir()):
         media.rmdir()
+    if links.is_file():
+        if changes:
+            with closing(sqlite3.connect(folder/ARCHIVE_NAME)) as db, db, links.open(encoding='utf-8') as rows:
+                for line in rows:
+                    cancel()
+                    username, local_id, references = json.loads(line)
+                    if not any(original in changes for _, original in references):
+                        continue
+                    table = message_table(username)
+                    body, = db.execute(f'SELECT coalesce(full_message_content, message_content) FROM {table} WHERE local_id=?',
+                                       (local_id,)).fetchone()
+                    parts, start = [], 0
+                    for offset, original in references:
+                        parts.extend((body[start:offset], changes.get(original, original)))
+                        start = offset + len(original)
+                    parts.append(body[start:])
+                    visible, full = preview_large_body(''.join(parts))
+                    db.execute(f'UPDATE {table} SET message_content=?, full_message_content=? WHERE local_id=?',
+                               (visible, full, local_id))
+        links.unlink()
     report = folder/'resource-report.jsonl'
     if changes and report.is_file():
         updated = report.with_suffix('.tmp')

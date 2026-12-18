@@ -14,7 +14,6 @@ const DialogPortal = DialogPrimitive.Portal
 export type DialogTriggerShape = {
   width: number
   height: number
-  radius: number
 }
 
 export function useDialogTriggerShape() {
@@ -26,15 +25,9 @@ export function useDialogTriggerShape() {
     }
     const trigger = event.currentTarget
     const { width, height } = trigger.getBoundingClientRect()
-    const shortSide = Math.min(width, height)
-    const cssRadius = getComputedStyle(trigger).borderTopLeftRadius
-    const radius = cssRadius.includes("infinity")
-      ? shortSide / 2
-      : Math.min(shortSide / 2, (Number.parseFloat(cssRadius) || 0) * (cssRadius.endsWith("%") ? shortSide / 100 : 1))
     setTriggerShape({
       width: Math.max(1, width),
       height: Math.max(1, height),
-      radius,
     })
   }, [])
   return [triggerShape, recordTriggerShape] as const
@@ -92,7 +85,7 @@ export const DialogContent = React.forwardRef<
     ref
   ) => (
     <DialogPortal>
-      <DialogOverlay frosted={frosted} data-dialog-trigger-shape={triggerShape ? "" : undefined}
+      <DialogOverlay frosted={frosted}
         className={cn("moect-centered-overlay", nested ? "z-[102]" : frosted && "moect-page-blur")} />
       <DialogPrimitive.Content
         ref={ref}
@@ -101,14 +94,13 @@ export const DialogContent = React.forwardRef<
           ...style,
           "--dialog-trigger-width": `${triggerShape.width}px`,
           "--dialog-trigger-height": `${triggerShape.height}px`,
-          "--dialog-trigger-radius": `${triggerShape.radius}px`,
         } as React.CSSProperties : style}
         className={cn(
           "moect-centered-dialog fixed outline-none",
           nested ? "z-[103]" : "z-[101]",
           workspace
             ? "moect-workspace-dialog top-14 bottom-4 flex flex-col rounded-2xl"
-            : "inset-0 m-auto h-fit w-full max-w-lg rounded-xl",
+            : "moect-dialog-reveal inset-0 m-auto h-fit w-full max-w-lg rounded-xl",
           className
         )}
         onEscapeKeyDown={(event) => {
@@ -136,7 +128,7 @@ export const DialogContent = React.forwardRef<
         }}
         {...props}
       >
-        <span aria-hidden="true" className="moect-dialog-surface-frame">
+        <span aria-hidden="true" className="moect-dialog-frame">
           <span className={cn(
             "moect-dialog-surface",
             frosted ? "frosted-surface frosted-dialog" : "bg-card shadow-[0_8px_30px_rgba(0,0,0,0.08)]",
@@ -148,7 +140,9 @@ export const DialogContent = React.forwardRef<
             <WindowControls />
           </div>
         )}
-        {scrollAreaClassName ? (
+        {workspace ? (
+          <div className="moect-dialog-reveal flex min-h-0 flex-1 flex-col">{children}</div>
+        ) : scrollAreaClassName ? (
           <div className={cn("relative max-h-[inherit] overflow-y-auto rounded-[inherit]", scrollAreaClassName)}>{children}</div>
         ) : children}
       </DialogPrimitive.Content>

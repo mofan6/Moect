@@ -59,13 +59,18 @@ class BackupPicker:
             if not entries:
                 raise ValueError('这份 iPhone 备份中没有找到可读取的微信聊天数据库。')
         else:
-            # Restrict discovery to one account. Never mix shards from siblings.
-            if (root/'session'/'session.db').is_file():
-                db = root
+            # Both the original db_storage and the exported copy may exist.
+            for db in (root, root/'decrypted', root/'db_storage'):
+                session = db/'session'/'session.db'
+                messages = db/'message'
+                if not session.is_file() or not messages.is_dir():
+                    continue
+                if not session.resolve().is_relative_to(root) or not messages.resolve().is_relative_to(root):
+                    continue
+                with session.open('rb') as stream:
+                    if stream.read(16) == b'SQLite format 3\x00':
+                        break
             else:
-                db = next((root/name for name in ('db_storage', 'decrypted')
-                           if (root/name/'session'/'session.db').is_file()), None)
-            if not db:
                 raise ValueError('请选择包含 session、message 的 4.x 已解密备份，或包含 Manifest.db 的 iPhone 备份文件夹。')
             name = root.name if db != root else db.parent.name
             uid = name if re.fullmatch(r'wxid_[a-zA-Z0-9_]+', name) else ''

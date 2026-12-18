@@ -15,10 +15,12 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import sqlite3
 import threading
+from functools import cached_property
 from pathlib import Path
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -34,6 +36,11 @@ except ImportError:                                     # pragma: no cover
 # zstandard 的解压器实例内部持有一个 ZSTD_DCtx，官方文档明确说明实例不是
 # 线程安全的；批量导出会开 2-4 个 worker 并发解压，因此每个线程各建一个。
 _ZSTD_LOCAL = threading.local()
+
+
+def _timestamp(value):
+    # Imported snapshots can contain text or binary in numeric timestamp columns.
+    return value if type(value) is int or (type(value) is float and math.isfinite(value)) else 0
 
 
 def zstd_decompressor():
@@ -287,6 +294,100 @@ def _display_name(row) -> str:
     return ""
 
 
+class _SenderNames(dict):
+    @cached_property
+    def usernames(self):
+        return frozenset(self.values())
+
+
+def backup_uri(path):
+    """Avoid SQLite creating sidecars on a static backup. Keep pending journals visible."""
+    path = Path(path).resolve()
+    uri = path.as_uri() + '?mode=ro'
+    # Only a WAL-mode header (SQLite format bytes 18/19) needs this fallback.
+    # Normal databases retain SQLite's usual locking and change detection.
+    try:
+        with path.open('rb') as stream:
+            if stream.read(20)[18:20] != b'\x02\x02':
+                return uri
+    except OSError:
+        return uri
+    for suffix in ('-wal', '-journal'):
+        try:
+            if path.with_name(path.name + suffix).stat().st_size:
+                return uri
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return uri
+    return uri + '&immutable=1'
+
+
+def message_db_name(name):
+    """Group timestamped copies, but never treat an FTS or resource index as a shard."""
+    match = re.fullmatch(r'((?:biz_)?message_\d+)(?:\s*\([^)]*\))*\.db', name)
+    return match[1] + '.db' if match else None
+
+
+def _same_database(first, second):
+    # Compare just conflicting names. Equal main files can have different uncommitted pages.
+    for suffix in ('-wal', '-journal', ''):
+        a, b = (path.with_name(path.name + suffix) for path in (first, second))
+        if suffix and not a.exists() and not b.exists():
+            continue
+        if not a.is_file() or not b.is_file() or a.stat().st_size != b.stat().st_size:
+            return False
+        with a.open('rb') as left, b.open('rb') as right:
+            while block := left.read(1024 * 1024):
+                if block != right.read(len(block)):
+                    return False
+            if right.read(1):
+                return False
+    return True
+
+
+def database_files(root):
+    """Keep recursive shards, but never merge a second account or older backup."""
+    base = Path(root)
+    session = base/'session'/'session.db'
+    if not session.is_file():
+        session = base/'session.db'
+    if not session.is_file():
+        # Older selections can point to a parent folder around one snapshot.
+        candidates = base.rglob('session.db')
+        session = next(candidates, None)
+        if next(candidates, None) is not None:
+            raise ValueError('此目录包含多份备份，请选择其中一份。')
+        if session:
+            base = session.parent.parent if session.parent.name == 'session' else session.parent
+    for current, dirs, files in os.walk(base):
+        folder = Path(current)
+        if folder != base and (
+            ('session' in dirs and (folder/'session'/'session.db').is_file()) or
+            ('session.db' in files and session and folder != session.parent)
+        ):
+            dirs.clear()
+            continue
+        # Shards with the same number in separate subfolders can be distinct.
+        shards = {}
+        for name in files:
+            if not name.endswith('.db'):
+                continue
+            path = folder/name
+            if path.is_symlink() or not path.is_file():
+                continue
+            key = message_db_name(name)
+            if not key:
+                yield path
+                continue
+            other = shards.get(key)
+            if other and not _same_database(other, path):
+                raise ValueError(f'同一目录下的消息库 {other.name} 和 {name} 内容不同，请选择只含一份备份的目录。')
+            if not other or name == key:
+                shards[key] = path
+        yield from shards.values()
+
+
 class Wx4Data:
     """解密后数据的统一访问入口。"""
 
@@ -301,7 +402,8 @@ class Wx4Data:
         self._conns: dict[str, sqlite3.Connection | None] = {}
         self._db_locations: dict[str, str] = {}
         self._tables: dict[int, set] = {}
-        self._names_by_db: dict[sqlite3.Connection, dict] = {}
+        self._names_by_db: dict[str, _SenderNames] = {}
+        self._names_lock = threading.Lock()
         self.contacts: dict[str, dict] = {}
         self.room_members: dict[str, list[str]] = {}
         self.rooms: dict[str, dict] = {}
@@ -316,6 +418,8 @@ class Wx4Data:
             else:
                 # Batch workers read the same snapshot. Identity lookups are
                 # read-only, while the SQLite connections stay worker-local.
+                self._names_by_db = identity_from._names_by_db
+                self._names_lock = identity_from._names_lock
                 self.contacts = identity_from.contacts
                 self.rooms = identity_from.rooms
                 self.room_members = identity_from.room_members
@@ -330,14 +434,17 @@ class Wx4Data:
         msg_found: list[tuple[str, sqlite3.Connection]] = []
         media_found: list[tuple[str, sqlite3.Connection]] = []
         for rel in self._iter_db_rel():
-            base = re.sub(r"\s*\([^)]*\)\.db$", ".db", os.path.basename(rel))
+            name = os.path.basename(rel)
+            shard = message_db_name(name)
+            base = shard or re.sub(r"\s*\([^)]*\)\.db$", ".db", name)
             self._db_locations.setdefault(base, rel)
             con = self._open(rel)
-            if con is None:
-                continue
-            if re.fullmatch(r"(?:biz_)?message_\d*\.db", base):
+            if shard:
+                tables = self.tables_of(con)
+                if 'Name2Id' not in tables and not any(table.startswith('Msg_') for table in tables):
+                    raise ValueError(f'消息库 {rel} 无法读取或格式不完整，请检查备份或重新生成快照。')
                 msg_found.append((rel, con))
-            elif re.fullmatch(r"media_\d*\.db", base):
+            elif con is not None and re.fullmatch(r"media_\d*\.db", base):
                 media_found.append((rel, con))
         msg_found.sort(key=lambda x: x[0])
         media_found.sort(key=lambda x: x[0])
@@ -352,7 +459,7 @@ class Wx4Data:
         con = None
         if os.path.exists(path):
             try:
-                con = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)
+                con = sqlite3.connect(backup_uri(path), uri=True)
                 con.text_factory = sqlite_text
                 con.row_factory = sqlite3.Row
                 self._tables[id(con)] = {
@@ -370,10 +477,8 @@ class Wx4Data:
         return self._db_locations.get(name_no_ext + ".db")
 
     def _iter_db_rel(self):
-        for root, _dirs, files in os.walk(self.root):
-            for f in files:
-                if f.endswith(".db"):
-                    yield os.path.relpath(os.path.join(root, f), self.root)
+        for path in database_files(self.root):
+            yield os.path.relpath(path, self.root)
 
     def tables_of(self, con) -> set:
         return self._tables.get(id(con), set())
@@ -388,7 +493,7 @@ class Wx4Data:
         self._conns.clear()
         self._db_locations.clear()
         self._tables.clear()
-        self._names_by_db.clear()
+        self._names_by_db = {}
         self.msg_dbs.clear()
         self.media_dbs.clear()
 
@@ -446,16 +551,19 @@ class Wx4Data:
                 if isinstance(username, str) and username.endswith('@chatroom'):
                     self.rooms[username] = room
                     if room.get('id') is not None:room_ids[room['id']] = username
-            rows = con.execute("select room_id,member_id from chatroom_member").fetchall()
+            rows = con.execute("SELECT DISTINCT room_id,member_id FROM chatroom_member WHERE member_id IS NOT NULL")
+            for r in rows:
+                room = room_ids.get(r["room_id"])
+                if not room:
+                    continue
+                # A group member need not have a contact card in this snapshot.
+                info = self.rooms[room]
+                info['_member_count'] = info.get('_member_count', 0) + 1
+                m = self.contacts.get("#id:%s" % r["member_id"])
+                if m:
+                    self.room_members.setdefault(room, []).append(m["username"])
         except sqlite3.Error:
             return
-        for r in rows:
-            room = room_ids.get(r["room_id"])
-            if not room:
-                continue
-            m = self.contacts.get("#id:%s" % r["member_id"])
-            if m:
-                self.room_members.setdefault(room, []).append(m["username"])
         self.progress("装载 %d 个群的成员列表" % len(self.room_members))
 
     # -- 名字 --------------------------------------------------------------
@@ -510,14 +618,15 @@ class Wx4Data:
             username = d.get("username") or ""
             if not username:
                 continue
+            last_time = _timestamp(d.get("last_timestamp"))
             out.append({
                 "username": username,
                 "display": self.session_display(username),
                 "avatar_url": self.avatar_of(username),
                 "unread": d.get("unread_count") or 0,
                 "summary": to_text(d.get("summary"))[:120],
-                "last_time": d.get("last_timestamp") or 0,
-                "sort_time": d.get("sort_timestamp") or d.get("last_timestamp") or 0,
+                "last_time": last_time,
+                "sort_time": _timestamp(d.get("sort_timestamp")) or last_time,
                 "is_group": username.endswith("@chatroom"),
                 "last_sender": d.get("last_msg_sender") or "",
                 "last_type": d.get("last_msg_type") or 0,
@@ -545,6 +654,7 @@ class Wx4Data:
             if username in existing:
                 continue
             latest = None
+            timestamp = 0
             sender = ''
             for con, names in databases:
                 cols = {row[1] for row in con.execute('PRAGMA table_info("' + table + '")')}
@@ -553,13 +663,20 @@ class Wx4Data:
                 fields = ('create_time', 'local_type', 'message_content', 'compress_content', 'real_sender_id')
                 select = ','.join('"' + field + '"' if field in cols else 'NULL AS "' + field + '"' for field in fields)
                 order = 'create_time DESC' + (', local_id DESC' if 'local_id' in cols else '')
-                row = con.execute('SELECT ' + select + ' FROM "' + table + '" ORDER BY ' + order + ' LIMIT 1').fetchone()
-                if row is not None and (latest is None or (row['create_time'] or 0) > (latest['create_time'] or 0)):
-                    latest = row
+                query = f'SELECT {select} FROM "{table}"'
+                tail = ' ORDER BY ' + order + ' LIMIT 1'
+                row = con.execute(query + tail).fetchone()
+                if row is None:
+                    continue
+                # SQLite sorts text/blobs ahead of numbers in descending order.
+                if isinstance(row['create_time'], (str, bytes)):
+                    row = con.execute(query + " WHERE typeof(create_time) IN ('integer','real')" + tail).fetchone() or row
+                when = _timestamp(row['create_time'])
+                if latest is None or when > timestamp:
+                    latest, timestamp = row, when
                     sender = names.get(row['real_sender_id'], '')
             if latest is None:
                 continue
-            timestamp = latest['create_time'] or 0
             kind = normalize_local_type(latest['local_type'])
             content = decode_content(latest['message_content'], latest['compress_content'])
             summary = self._describe({'type': kind, 'raw_type': latest['local_type'], 'content': content}, _xml(content))['text']
@@ -579,13 +696,16 @@ class Wx4Data:
         return "Msg_" + hashlib.md5(username.encode("utf-8")).hexdigest()
 
     def _name2id(self, con) -> dict:
-        if con in self._names_by_db:
-            return self._names_by_db[con]
-        try:
-            self._names_by_db[con] = {r[0]: r[1] for r in con.execute("select rowid,user_name from Name2Id")}
-        except sqlite3.Error:
-            return {}
-        return self._names_by_db[con]
+        # Share only immutable lookup data within this snapshot, never a connection.
+        rel = next(name for name, db in self._conns.items() if db is con)
+        if rel not in self._names_by_db:
+            with self._names_lock:
+                if rel not in self._names_by_db:
+                    try:
+                        self._names_by_db[rel] = _SenderNames(con.execute("SELECT rowid,user_name FROM Name2Id"))
+                    except sqlite3.Error:
+                        return {}
+        return self._names_by_db[rel]
 
     def has_messages(self, username: str) -> bool:
         t = self.msg_table_for(username)
@@ -612,7 +732,7 @@ class Wx4Data:
             except sqlite3.Error:
                 continue
             for r in rows:
-                ct = r["create_time"] or 0
+                ct = _timestamp(r["create_time"])
                 if start and ct < start:
                     continue
                 if end and ct > end:
@@ -626,14 +746,15 @@ class Wx4Data:
             out = out[-limit:] if ascending else out[:limit]
         return out
 
-    def _build_msg(self, r, id2name, session, shard) -> dict:
+    def _build_msg(self, r, id2name, session, shard, *, for_export=False) -> dict:
         raw_type = r["local_type"]
         mtype = normalize_local_type(raw_type)
         content = decode_content(r["message_content"], r["compress_content"])
         sender = id2name.get(r["real_sender_id"], "")
+        timestamp = _timestamp(r['create_time'])
         try:
-            time_str = (datetime.fromtimestamp(r['create_time'], WECHAT_TIME_ZONE).strftime('%Y-%m-%d %H:%M:%S')
-                        if r['create_time'] else '')
+            time_str = (datetime.fromtimestamp(timestamp, WECHAT_TIME_ZONE).strftime('%Y-%m-%d %H:%M:%S')
+                        if timestamp else '')
         except (ValueError, OverflowError, OSError, TypeError):
             time_str = ''
         # A group wire body begins with the sender's actual username, which
@@ -644,7 +765,9 @@ class Wx4Data:
             if head.endswith(':'):
                 maybe=head[:-1]
                 if re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@-]{1,190}',maybe):
-                    known=maybe==sender or maybe in self.contacts or maybe in id2name.values() or maybe in self.room_members.get(session,())
+                    known = (maybe == sender or maybe in self.contacts or
+                             maybe in (id2name.usernames if isinstance(id2name, _SenderNames) else id2name.values())
+                             or maybe in self.room_members.get(session, ()))
                     alias=(self.contacts.get(sender) or {}).get('alias') if sender else ''
                     recognizable=not sender and (maybe.startswith('wxid_') or maybe.endswith('@openim'))
                     if known or maybe==alias or recognizable:
@@ -659,7 +782,7 @@ class Wx4Data:
             "type": mtype,
             "raw_type": raw_type,
             "type_name": TYPE_NAMES.get(mtype, "其他(%s)" % mtype),
-            "create_time": r["create_time"] or 0,
+            "create_time": timestamp,
             "time_str": time_str,
             "sender_wxid": sender,
             "sender": self.name_of(sender) if sender else ("系统" if mtype in (10000, 10002) else "未知发送者"),
@@ -668,6 +791,10 @@ class Wx4Data:
             "content": content,
             "session": session,
         }
+        # Plain text has no attachments to resolve. Keep the reader/preview metadata intact.
+        if for_export and mtype == 1 and '<' not in content:
+            msg.update(self._describe(msg, None))
+            return msg
         root = _xml(content)
         msg.update(self._describe(msg, root))
         msg['_media'] = self._media_hints(root)

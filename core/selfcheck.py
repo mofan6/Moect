@@ -17,11 +17,14 @@ def run(report):
     result = {'version': VERSION, 'checks': {}}
     try:
         if sys.platform == 'darwin':
+            import certifi
             import platform
+            import ssl
             import Security
             import WebKit
             result['macos'] = platform.mac_ver()[0]
             result['checks']['cocoa'] = bool(WebKit.WKWebView and Security.SecItemCopyMatching)
+            result['checks']['github_ca'] = bool(ssl.create_default_context(cafile=certifi.where()).get_ca_certs())
         else:
             import clr
             clr.AddReference('System.Windows.Forms')

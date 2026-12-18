@@ -29,9 +29,18 @@ const OnlineMarkdown=memo(function OnlineMarkdown({body}:{body:string}){
 })
 
 // An automatic notice has no click event, so use the announcement shortcut's resting shape.
-const automaticNoticeShape={width:36,height:36,radius:18}
+const automaticNoticeShape={width:36,height:36}
 
-export function OnlineCenter({summary,blocked,sidebar}:{summary:any;blocked:boolean;sidebar:boolean}){
+type GitHubState={checking?:boolean;error?:string;has_update?:boolean;latest_version?:string}
+export function OnlineCenter({summary,blocked,sidebar,version}:{summary:any;blocked:boolean;sidebar:boolean;version:string}){
+  const [github,setGithub]=useState<GitHubState>({})
+  const checkRelease=async()=>{
+    if(github.checking)return
+    setGithub({checking:true})
+    try{setGithub(await call('github_check'))}
+    catch(error){setGithub({error:(error as Error).message||'暂时无法访问 GitHub，请稍后重试。'})}
+  }
+  const openRelease=()=>call('source',{name:'releases'}).catch(error=>toast.error('无法打开 GitHub',{description:error.message}))
   const [data,setData]=useState<any>(null),[mode,setMode]=useState<'notices'|'update'|null>(null),[panel,setPanel]=useState<'notices'|'update'>('notices'),[selected,setSelected]=useState(''),[remaining,setRemaining]=useState(2),[saving,setSaving]=useState(false),[host,setHost]=useState<HTMLElement|null>(null)
   const [triggerShape,recordTriggerShape]=useDialogTriggerShape()
   const shown=useRef(new Set<string>()),focusQueue=useRef<Promise<any>>(Promise.resolve()),openRef=useRef(mode),blockedRef=useRef(blocked),dataRef=useRef<any>(null)
@@ -64,7 +73,18 @@ export function OnlineCenter({summary,blocked,sidebar}:{summary:any;blocked:bool
     const timer=setInterval(()=>{if(!stopped&&isActive)setRemaining(Math.max(0,available-(performance.now()-started)/1000))},100)
     return()=>{stopped=true;clearInterval(timer);window.removeEventListener('focus',sync);window.removeEventListener('blur',sync);document.removeEventListener('visibilitychange',sync);focusQueue.current=focusQueue.current.catch(()=>{}).then(()=>call('notice_focus',{id:notice.id,active:false})).catch(()=>{})}
   },[mode,notice?.id,notice?.read])
-  const show=(next:'notices'|'update',event:MouseEvent<HTMLButtonElement>)=>{recordTriggerShape(event);setPanel(next);setMode(next);if(next==='notices'){const first=notices.find((n:any)=>!n.read)||notices[0];setSelected(first?.id||'');if(first)shown.current.add(first.id)}void call('online_check').catch(()=>{})}
+  const show=(next:'notices'|'update',event:MouseEvent<HTMLButtonElement>)=>{
+    recordTriggerShape(event);setPanel(next);setMode(next)
+    if(next==='update'){
+      if(isMac)void checkRelease()
+      else void call('online_check').catch(()=>{})
+      return
+    }
+    const first=notices.find((n:any)=>!n.read)||notices[0]
+    setSelected(first?.id||'')
+    if(first)shown.current.add(first.id)
+    void call('online_check').catch(()=>{})
+  }
   const read=async()=>{
     if(!notice)return
     if(notice.read){dismiss();return}
@@ -74,16 +94,34 @@ export function OnlineCenter({summary,blocked,sidebar}:{summary:any;blocked:bool
   const check=async()=>{try{await call('online_check');await load()}catch(error){toast.error('检查未完成',{description:(error as Error).message})}}
   const downloadUpdate=async()=>{try{await call('update_download');await load()}catch(error){toast.error('暂时无法更新',{description:(error as Error).message})}}
   const apply=async()=>{setSaving(true);try{await call('update_apply')}catch(error){toast.error('暂时无法安装更新',{description:(error as Error).message});setSaving(false)}}
-  const hasUpdate=data?.has_update??summary?.has_update
-  const updateLabel=isMac?'查看 GitHub 版本':hasUpdate?'发现新版本，点击更新':'检查更新'
-  const controls=<div className="online-shortcuts"><button type="button" className={'online-update-shortcut '+(hasUpdate?'available':'')} title={updateLabel} aria-label={updateLabel} onClick={event=>isMac?void call('source',{name:'releases'}):show('update',event)}><Download size={16}/>{hasUpdate&&<i className="online-update-dot" aria-hidden="true"/>}</button><button type="button" className="online-notice-shortcut" title={unread?`${unread} 条未读公告`:'公告'} aria-label="公告" onClick={event=>show('notices',event)}><Megaphone size={16}/>{unread>0&&<i/>}</button></div>
+  const hasUpdate=isMac?github.has_update:data?.has_update??summary?.has_update
+  const updateLabel=hasUpdate?(isMac?'发现新版本，点击查看':'发现新版本，点击更新'):'检查更新'
+  const controls=<div className="online-shortcuts"><button type="button" className={'online-update-shortcut '+(hasUpdate?'available':'')} title={updateLabel} aria-label={updateLabel} onClick={event=>show('update',event)}><Download size={16}/>{hasUpdate&&<i className="online-update-dot" aria-hidden="true"/>}</button><button type="button" className="online-notice-shortcut" title={unread?`${unread} 条未读公告`:'公告'} aria-label="公告" onClick={event=>show('notices',event)}><Megaphone size={16}/>{unread>0&&<i/>}</button></div>
   // Keep the chosen content during Radix's closing animation. A closed notice
   // must not turn into update details just because mode has become null.
   return <>{host&&createPortal(controls,host)}<Dialog open={mode!==null} onOpenChange={open=>{if(!open)dismiss()}}><DialogContent frosted triggerShape={triggerShape??automaticNoticeShape} className={panel==='notices'?'online-dialog notice-dialog':'online-dialog update-dialog'} aria-describedby="online-description">
-    <header className="online-dialog-header"><span className="online-header-icon">{panel==='notices'?<Megaphone size={20}/>:<Download size={20}/>}</span><div><DialogTitle className="text-base font-semibold">{panel==='notices'?'Moect 公告':'软件更新'}</DialogTitle><p id="online-description">{panel==='notices'?'来自 Moect 的消息与使用提醒':'获取新功能和修复，保留你的本地归档'}</p></div><button type="button" aria-label="关闭" onClick={dismiss}><X size={17}/></button></header>
+    <header className="online-dialog-header"><span className="online-header-icon">{panel==='notices'?<Megaphone size={20}/>:<Download size={20}/>}</span><div><DialogTitle className="text-base font-semibold">{panel==='notices'?'Moect 公告':'软件更新'}</DialogTitle><p id="online-description">{panel==='notices'?'来自 Moect 的消息与使用提醒':isMac?'Moect for Mac · 当前版本 '+version:'获取新功能和修复，保留你的本地归档'}</p></div><button type="button" aria-label="关闭" onClick={dismiss}><X size={17}/></button></header>
     {panel==='notices'?<>
       <div className={'online-notices '+(notices.length>1?'multiple':'')}>{notices.length>1&&<nav aria-label="公告列表">{notices.map((n:any)=><button type="button" key={n.id} className={n.id===selected?'selected':''} onClick={()=>{setSelected(n.id);shown.current.add(n.id)}}><span>{!n.read&&<i/>}{n.title}</span><small>{new Date(n.published_at).toLocaleDateString('zh-CN')}</small></button>)}</nav>}<article>{notice?<><div className="online-notice-meta"><span>{notice.read?'已阅读':'未读公告'}</span><time>{new Date(notice.published_at).toLocaleString('zh-CN')}</time></div><h2>{notice.title}</h2><OnlineMarkdown body={notice.body}/></>:<div className="online-empty"><Bell size={34}/><strong>{data?.configured?(data?.error?'暂时无法获取公告':'暂无公告'):'公告服务正在准备中'}</strong><p>{data?.error||'有新的消息时，会在这里通知你。'}</p></div>}</article></div>
       <footer className="online-dialog-footer"><span>{notice&&!notice.read?(remaining>0?'阅读两秒后可确认':'感谢阅读'):'已读记录仅保存在这台电脑'}</span><div><Button variant="ghost" className="rounded-full" onClick={check} disabled={data?.checking}><RefreshCw size={14} className={data?.checking?'animate-spin mr-1.5':'mr-1.5'}/>刷新</Button>{notice&&<Button className="rounded-full px-5" onClick={read} disabled={saving||(!notice.read&&remaining>0)}>{remaining>0&&!notice.read?`知道了（${Math.ceil(remaining)}秒）`:notice.read?'关闭':'知道了'}{remaining<=0&&<Check size={14} className="ml-1.5"/>}</Button>}</div></footer>
+    </>:isMac?<>
+      <div className="online-update-body">
+        <div className={'online-version-icon '+(hasUpdate?'has-update':'')}>
+          {github.checking?<RefreshCw className="animate-spin" size={28}/>:hasUpdate||github.error?<Download size={31}/>:<Check size={31}/>}
+        </div>
+        <h2 aria-live="polite">{github.checking?'正在检查新版本…':github.error?'暂时无法检查更新':hasUpdate?'发现新版本 '+github.latest_version:version===github.latest_version?'已是最新版本':'暂无可用更新'}</h2>
+        <p className="online-version-copy">{github.checking?'正在查询 GitHub 上的最新发布。':github.error||(
+          hasUpdate?'在 GitHub 发布页查看更新说明，选择适用于 Mac 的文件下载。':'GitHub 最新发布版本为 '+github.latest_version+'。')}</p>
+      </div>
+      <footer className="online-dialog-footer">
+        <span>版本信息来自 GitHub Releases</span>
+        <div>
+          <Button variant="ghost" className="rounded-full" onClick={checkRelease} disabled={github.checking}>
+            <RefreshCw size={14} className="mr-1.5"/>{github.error?'重试':'检查更新'}
+          </Button>
+          {hasUpdate&&<Button className="rounded-full" onClick={openRelease}>前往 GitHub 发布页<ExternalLink size={14} className="ml-1.5"/></Button>}
+        </div>
+      </footer>
     </>:<>
       <div className="online-update-body">
         <div className={'online-version-icon '+(hasUpdate?'has-update':'')}><Download size={31}/></div>

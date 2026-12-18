@@ -43,8 +43,9 @@ def check_input():
             raise FileNotFoundError(path)
     if json.loads((ROOT/'frontend/package.json').read_text(encoding='utf8'))['version'] != VERSION:
         raise ValueError('前端与主程序版本不一致。')
-    if not any('open_backup' in path.read_text(encoding='utf8') for path in page.parent.glob('assets/index-*.js')):
-        raise ValueError('请先重新构建包含 Mac 备份入口的前端。')
+    scripts = ''.join((page.parent/name).read_text(encoding='utf8') for name in assets.files if name.endswith('.js'))
+    if 'open_backup' not in scripts or 'github_check' not in scripts:
+        raise ValueError('请先重新构建包含 Mac 备份和更新入口的前端。')
 
 
 def run(*args, timeout=900, **kwargs):

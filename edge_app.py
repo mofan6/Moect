@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 import webview
-from core.service import Service
+from core.service import Service, check_request_size
 from core.version import SOURCE_URLS
 from core.paths import app_data_root
 from core.window_state import DEFAULT_SIZE,MIN_SIZE,WindowPlacement
@@ -14,6 +14,7 @@ MAC = sys.platform == 'darwin'
 
 if MAC:
     from core.macos import BackupPicker, open_item, connect_webkit, serve_ui
+    from core.online import github_check
     launch_item = open_item
 else:
     from core.windows_shell import reveal_file
@@ -43,10 +44,11 @@ class Api:
         try:
             if not isinstance(action,str) or not isinstance(payload or {},dict):raise ValueError('请求无效')
             payload=payload or {}
-            bounded = {k: v for k, v in payload.items() if k != 'sessions'} if action == 'export' else payload
-            if len(json.dumps(bounded))>100000:raise ValueError('请求过大')
+            check_request_size(action, payload)
             svc=self._service;window=self._window
             if MAC:
+                if action == 'github_check':
+                    return {'result': github_check()}
                 if action == 'open_backup':
                     return {'result': self._picker.load(svc, payload)}
                 if action in ('detect', 'connect', 'choose_storage', 'recover_images', 'refresh_assets'):
@@ -73,13 +75,14 @@ class Api:
                 elif action=='window_close':window.destroy()
                 elif action!='window_state':raise ValueError('不支持的窗口操作')
                 return {'result':{'maximized':self._frame.isMaximized()}}
-            if action in ('choose_archive','choose_output','choose_storage','choose_cache','choose_diagnostics'):
+            if action in ('choose_archive','choose_output','choose_storage','choose_cache','choose_diagnostics','choose_incremental'):
                 folders=window.create_file_dialog(webview.FileDialog.FOLDER)
                 if not folders:return {'result':{'cancelled':True}}
                 if action=='choose_output':
                     result=svc.set_export_directory(folders[0])
                 elif action=='choose_archive':
                     result = self._picker.inspect(folders[0]) if MAC else svc.import_archive(folders[0])
+                elif action=='choose_incremental':result=svc.preview_incremental(folder=folders[0],request=payload.get('request'))
                 elif action=='choose_cache':result=svc.storage_job('storage_migrate', folders[0])
                 elif action=='choose_diagnostics':
                     from core.diagnostics import write_report
@@ -182,7 +185,26 @@ def main():
         return run(args.self_check)
     if not MAC:
         ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-    service=Service(BASE/'ui',args.data_dir)
+    try:
+        service=Service(BASE/'ui', args.data_dir, True)
+    except OSError as exc:
+        if MAC:
+            from AppKit import NSAlert, NSApplication
+            NSApplication.sharedApplication()
+            alert = NSAlert.alloc().init()
+            alert.setMessageText_('Moect 启动失败')
+            alert.setInformativeText_(str(exc))
+            alert.runModal()
+        else:
+            ctypes.windll.user32.MessageBoxW(None, str(exc), 'Moect 启动失败', 0x10)
+        return 1
+    try:
+        return run_window(args, service)
+    finally:
+        service.shutdown()
+
+
+def run_window(args, service):
     if MAC and args.smoke:service.online.configured=False
     if args.demo:service.demo()
     api=Api(service)
@@ -224,7 +246,6 @@ def main():
     except RuntimeError as error:
         if not str(error).startswith('Failed to resolve Python.Runtime.Loader.Initialize from '):
             raise
-        service.shutdown()
         ctypes.windll.user32.MessageBoxW(None,
             '无法加载 Moect 的界面组件 Python.Runtime.dll。\n\n'
             '如果使用便携版，请右键官方下载的 ZIP，打开「属性」。如果有「解除锁定」，勾选并应用后，'

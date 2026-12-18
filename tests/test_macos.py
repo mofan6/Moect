@@ -1,5 +1,7 @@
 """Local synthetic backups. No WeChat login, live files or network required."""
 import hashlib
+import io
+import json
 import plistlib
 import sqlite3
 import struct
@@ -16,8 +18,11 @@ from unittest.mock import patch
 import pysilk
 from PIL import Image
 
+from core.finder_backup import _file
 from core.macos import BackupPicker, keychain_password
 from core.media_codec import MediaCodec
+from core.online import github_check
+from core.version import SOURCE_URLS
 from core.paths import app_data_root
 from core.service import Service
 from core.sqlite_export import message_table
@@ -63,6 +68,31 @@ def add_account(root, account, label, *, attachments=False):
                         with wave.open(str(file(f'Audio/{digest}/4.aud')), 'wb') as audio:
                             audio.setparams((1, 2, 24000, 480, 'NONE', ''))
                             audio.writeframes(bytes(960))
+
+
+class MacUpdateTests(unittest.TestCase):
+    @patch('core.online.VERSION', '1.4.2')
+    @patch('core.online.urllib.request.build_opener')
+    def test_github_stable_versions(self, build):
+        send = build.return_value.open
+        for tag, newer in [('v1.4.10', True), ('1.4.2', False), ('V1.4.1', False)]:
+            release = dict(tag_name=tag, draft=False, prerelease=False, html_url='https://example.invalid')
+            send.return_value = io.BytesIO(json.dumps(release).encode())
+            self.assertEqual(github_check(), dict(current_version='1.4.2', latest_version=tag.lstrip('vV'), has_update=newer))
+            self.assertEqual(send.call_args.args[0].full_url, 'https://api.github.com/repos/mofan6/Moect/releases/latest')
+        self.assertEqual(SOURCE_URLS['releases'], 'https://github.com/mofan6/Moect/releases/latest')
+
+    @patch('core.online.urllib.request.build_opener')
+    def test_invalid_or_offline_release_is_not_reported_as_current(self, build):
+        send = build.return_value.open
+        for release in ({}, dict(tag_name='v2.0.0', draft=False, prerelease=True),
+                        dict(tag_name='v2.0.0-beta', draft=False, prerelease=False)):
+            send.return_value = io.BytesIO(json.dumps(release).encode())
+            with self.assertRaisesRegex(ValueError, 'GitHub'):
+                github_check()
+        send.side_effect = TimeoutError()
+        with self.assertRaisesRegex(ValueError, '重试'):
+            github_check()
 
 
 class MacBackupTests(unittest.TestCase):
@@ -124,6 +154,40 @@ class MacBackupTests(unittest.TestCase):
             self.assertEqual(self.service.online.install_mode(), 'macos')
             with self.assertRaises(ValueError):
                 self.service.online.prepare_apply()
+
+    def test_prefer_decrypted_copy_and_ignore_unreadable_sibling(self):
+        db = self.backup/'decrypted'
+        fixture(db, 5)
+        original = self.backup/'db_storage'
+        (original/'message').mkdir(parents=True)
+        (original/'session').mkdir()
+        (original/'session/session.db').write_bytes(b'unreadable')
+        self.select()
+        self.assertEqual(Path(self.service.library['root']), db.resolve())
+        self.assertEqual(Path(self.service.library['media_dir']), self.backup.resolve())
+        with self.assertRaisesRegex(ValueError, '已解密'):
+            self.picker.inspect(original)
+
+    def test_malformed_manifest_preserves_current_library(self):
+        self.service.demo()
+        for malformed in (b'<plist><dict>', plistlib.dumps(['invalid'])):
+            (self.backup/'Manifest.plist').write_bytes(malformed)
+            with self.assertRaisesRegex(ValueError, '清单损坏'):
+                self.picker.inspect(self.backup)
+            self.assertTrue(self.service.library['demo'])
+
+    def test_bad_finder_timestamp_does_not_hide_the_session(self):
+        account = 'a'*32
+        add_account(self.backup, account, 'red')
+        shard = _file(self.backup, f'Documents/{account}/DB/message_1.sqlite')
+        table = 'Chat_' + hashlib.md5(b'friend').hexdigest()
+        with closing(sqlite3.connect(shard)) as db, db:
+            db.execute(f"UPDATE {table} SET CreateTime='damaged' WHERE MesLocalID=4")
+        self.select()
+        with self.service.read_archive() as archive:
+            friend = next(row for row in archive.sessions() if row['username'] == 'friend')
+            self.assertEqual(friend['last_time'], 1700000002)
+            self.assertEqual(len(list(archive.messages('friend'))), 4)
 
     def test_desktop_catalogs_export_with_local_media(self):
         db = self.backup/'decrypted'

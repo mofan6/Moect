@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
+import type { PreviewFilter } from "./message-preview-modal"
 import { DateRangePicker } from "@/components/ui/date-range-picker"
 import { Users, User, FolderOpen, HelpCircle } from "lucide-react"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
@@ -31,15 +32,13 @@ export interface BatchExportItem {
   avatarUrl?: string
 }
 
-export type ExportDateRange = {start: string; end: string}
-
 interface BatchExportDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   items: BatchExportItem[]
   outputDir: string
   onChooseOutput: () => Promise<void>
-  initialDateRange?: ExportDateRange
+  initialFilter?: PreviewFilter
   triggerShape?: DialogTriggerShape
   onExport: (config: BatchExportConfig) => Promise<void>
 }
@@ -64,7 +63,7 @@ function ExportSwitch({id,title,description,checked,disabled,onChange}:{id:strin
   return <div className="flex items-center justify-between gap-6 px-5 py-4"><div className="min-w-0"><label htmlFor={id} className="block text-[13px] font-medium cursor-pointer">{title}</label><p id={id+'-description'} className="text-[12px] text-muted-foreground leading-relaxed mt-1">{description}</p></div><Switch id={id} aria-describedby={id+'-description'} checked={checked} disabled={disabled} onCheckedChange={onChange}/></div>
 }
 
-export function BatchExportDialog({ open, onOpenChange, items, outputDir, onChooseOutput, initialDateRange, triggerShape, onExport }: BatchExportDialogProps) {
+export function BatchExportDialog({ open, onOpenChange, items, outputDir, onChooseOutput, initialFilter, triggerShape, onExport }: BatchExportDialogProps) {
   const didInitRef = useRef(false)
   const pathHeadingId = useId()
   const keywordsHeadingId = useId()
@@ -95,9 +94,9 @@ export function BatchExportDialog({ open, onOpenChange, items, outputDir, onChoo
     if (didInitRef.current) return
     if (open) {
       setFormat('HTML')
-      setTimeRange(initialDateRange ? 'custom' : 'all')
-      setCustomStartDate(initialDateRange?.start || '')
-      setCustomEndDate(initialDateRange?.end || '')
+      setTimeRange(initialFilter?.start || initialFilter?.end ? 'custom' : 'all')
+      setCustomStartDate(initialFilter?.start || '')
+      setCustomEndDate(initialFilter?.end || '')
       setSubmitError(null)
       setIsExporting(false)
       setIncludeSystemMessages(true)
@@ -105,10 +104,10 @@ export function BatchExportDialog({ open, onOpenChange, items, outputDir, onChoo
       setIncludeAvatars(true)
       setAllowRemoteMedia(false)
       setSkipDownloadResourceTypes(undefined)
-      setKeywords('')
+      setKeywords(initialFilter?.query || '')
       didInitRef.current = true
     }
-  }, [open, initialDateRange])
+  }, [open, initialFilter])
 
   useEffect(() => {
     if (!open) {

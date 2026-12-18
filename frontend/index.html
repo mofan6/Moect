@@ -8,14 +8,13 @@
 </head>
 <body>
   <div id="root"></div>
-  <svg width="0" height="0" aria-hidden="true" focusable="false" style="position:absolute;pointer-events:none">
-    <filter id="moect-dialog-background-blur" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
-      <feGaussianBlur in="SourceGraphic" stdDeviation="8" edgeMode="duplicate" result="blurred"/>
-      <feFlood flood-opacity="0" result="mask"/>
-      <feComposite in="blurred" in2="mask" operator="in"/>
-      <feComposite in2="SourceGraphic" operator="over"/>
-    </filter>
-  </svg>
+  <!-- Prime the two small compositor surfaces once. Fully transparent layers are skipped. -->
+  <div id="dialog-warmup" inert aria-hidden="true" class="pointer-events-none motion-reduce:hidden">
+    <span class="frosted-dialog-overlay fixed left-0 top-0 h-24 w-36 opacity-[.003] will-change-[opacity]"></span>
+    <span class="moect-centered-dialog moect-dialog-reveal fixed inset-0 m-auto h-18 w-30 rounded-xl opacity-[.003]" data-state="open">
+      <span class="moect-dialog-frame"><span class="moect-dialog-surface frosted-surface frosted-dialog"></span></span>
+    </span>
+  </div>
   <script type="module" src="/src/main.tsx"></script>
 </body>
 </html>

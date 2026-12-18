@@ -244,7 +244,7 @@ function rows(){
   const query=$('#query').value.trim().toLocaleLowerCase(),type=$('#type').value;
   const from=start?timestamp(start):null,to=end?timestamp(end,true):null;
   return data.items.filter(item=>(!type||String(item.type)===type)&&(from===null||item.create_time>=from)&&
-    (to===null||item.create_time<=to)&&(!query||textForSearch(item).includes(query)));
+    (to===null||item.create_time<to+1)&&(!query||textForSearch(item).includes(query)));
 }
 
 function render(){

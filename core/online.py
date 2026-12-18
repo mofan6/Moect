@@ -10,7 +10,10 @@ import uuid
 import sys
 import threading
 import time
+import ssl
 import urllib.request
+from http.client import HTTPException
+from urllib.error import HTTPError
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime,timezone
@@ -30,6 +33,42 @@ class TrustedRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,request,fp,code,msg,headers,newurl):
         web_url(newurl,self.hosts)
         return super().redirect_request(request,fp,code,msg,headers,newurl)
+
+
+def github_check():
+    """Compare stable versions. The desktop only opens the fixed official release page."""
+    request = urllib.request.Request(
+        'https://api.github.com/repos/mofan6/Moect/releases/latest',
+        headers={'User-Agent': 'Moect/'+VERSION, 'Accept': 'application/vnd.github+json',
+                 'Cache-Control': 'no-cache'})
+    try:
+        # A standalone .app may not have the build machine's OpenSSL CA path.
+        import certifi
+        context = ssl.create_default_context()
+        context.load_verify_locations(cafile=certifi.where())
+        opener = urllib.request.build_opener(
+            TrustedRedirect({'api.github.com'}), urllib.request.HTTPSHandler(context=context))
+        with opener.open(request, timeout=8) as response:
+            blob = response.read(MAX_FEED+1)
+        if len(blob) > MAX_FEED:
+            raise ValueError()
+        release = json.loads(blob)
+        if release['draft'] is not False or release['prerelease'] is not False:
+            raise ValueError()
+        tag = release['tag_name']
+        if not isinstance(tag, str) or not tag.isascii():
+            raise ValueError()
+        latest = tag[1:] if tag.startswith(('v','V')) else tag
+        return {'current_version': VERSION, 'latest_version': latest,
+                'has_update': version(latest) > version(VERSION)}
+    except HTTPError as error:
+        if error.code in (403, 429):
+            raise ValueError('GitHub 暂时限制了请求次数，请稍后重试。') from None
+        raise ValueError('GitHub 发布页暂时无法访问，请稍后重试。') from None
+    except (OSError, HTTPException):
+        raise ValueError('无法连接 GitHub，请检查网络后重试。') from None
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise ValueError('暂时无法读取 GitHub 发布的版本信息，请稍后重试。') from None
 
 
 class OnlineChannel:
