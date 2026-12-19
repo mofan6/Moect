@@ -1,4 +1,4 @@
-Moect 2.0.0 for Linux x86_64
+Moect 2.0.1 for Linux x86_64
 
 CPython 3.12.16, python-build-standalone 20261215
 https://github.com/astral-sh/python-build-standalone/releases/tag/20261215
