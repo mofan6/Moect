@@ -11,6 +11,8 @@ from core.service import Service
 from tests.test_core import SESSION, fixture
 from wx4.reader import database_files
 
+BIZ_METADATA = ('TimeStamp', 'wcdb_builtin_compression_record')
+
 
 class BackupIntegrityTests(unittest.TestCase):
     def setUp(self):
@@ -59,12 +61,16 @@ class BackupIntegrityTests(unittest.TestCase):
         self.shard.rename(second/'message_0.db')
         self.assert_count(12)
 
-    def test_broken_shard_blocks_reopening_and_does_not_replace_current_backup(self):
+    def service_with_backup(self):
         previous = self.root/'previous'
         fixture(previous, count=2)
         service = Service(Path('ui'), self.root/'state')
         self.addCleanup(service.shutdown)
         service.import_archive(previous)
+        return service, previous
+
+    def test_broken_shard_blocks_reopening_and_does_not_replace_current_backup(self):
+        service, previous = self.service_with_backup()
         for content in (b'', b'corrupted'):
             with self.subTest(size=len(content)):
                 self.shard.write_bytes(content)
@@ -96,9 +102,42 @@ class BackupIntegrityTests(unittest.TestCase):
         validate_root(self.base)
         self.assert_count(6)
 
+    def add_shard(self, name, tables):
+        path = self.shard.with_name(name)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('PRAGMA user_version = 1')  # Keep the zero-table case a valid SQLite file.
+            for table in tables:
+                db.execute(f'CREATE TABLE "{table}" (id INTEGER)')
+        return path
+
     def test_empty_wechat_message_db_is_skipped(self):
-        biz = self.shard.with_name('biz_message_0.db')
-        with closing(sqlite3.connect(biz)) as db, db:
-            db.execute('CREATE TABLE TimeStamp (id INTEGER)')
-            db.execute('CREATE TABLE wcdb_builtin_compression_record (id INTEGER)')
+        self.add_shard('biz_message_0.db', BIZ_METADATA)
+        self.add_shard('biz_message_1 (1).db', BIZ_METADATA)
         self.assert_count(12)
+        with closing(Archive(self.library)) as archive:
+            self.assertEqual(len(archive.data.msg_dbs), 2)
+
+    def test_incomplete_shards_are_not_mistaken_for_empty_biz_dbs(self):
+        for name, tables in (
+            ('message_2.db', BIZ_METADATA),
+            ('biz_message_0.db', ('TimeStamp',)),
+            ('biz_message_0.db', ('wcdb_builtin_compression_record',)),
+            ('biz_message_0.db', BIZ_METADATA + ('unrelated',)),
+            ('biz_message_0.db', ()),
+        ):
+            with self.subTest(name=name, tables=tables):
+                path = self.add_shard(name, tables)
+                try:
+                    with self.assertRaisesRegex(ValueError, name):
+                        Archive(self.library).close()
+                finally:
+                    path.unlink()
+
+    def test_only_empty_biz_shard_cannot_replace_current_backup(self):
+        service, previous = self.service_with_backup()
+        self.shard.unlink()
+        self.shard.with_name('message_0.db').unlink()
+        self.add_shard('biz_message_0.db', BIZ_METADATA)
+        with self.assertRaises(ValueError):
+            service.import_archive(self.base)
+        self.assertEqual(service.library['root'], str(previous))
