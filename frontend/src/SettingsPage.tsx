@@ -8,10 +8,10 @@ import {McpTutorial} from './McpTutorial'
 
 type Props={state:any;changingAppearance:boolean;onTheme:(event:MouseEvent<HTMLButtonElement>)=>void;
   onAccent:(id:string)=>void;onAction:(action:string)=>void;onConnect:()=>void;
-  onShowHidden?:(event:MouseEvent<HTMLButtonElement>)=>void;onDemo:()=>void;onTutorial:()=>void;mcpTutorialOpen:boolean;onMcpTutorialChange:(open:boolean)=>void;
+  onImport:()=>void;onShowHidden?:(event:MouseEvent<HTMLButtonElement>)=>void;onDemo:()=>void;onTutorial:()=>void;mcpTutorialOpen:boolean;onMcpTutorialChange:(open:boolean)=>void;
   onStorageChanged:()=>Promise<any>;onError:(error:any)=>void}
 
-export function SettingsPage({state,changingAppearance,onTheme,onAccent,onAction,onConnect,onShowHidden,onDemo,onTutorial,mcpTutorialOpen,onMcpTutorialChange,onStorageChanged,onError}:Props){
+export function SettingsPage({state,changingAppearance,onTheme,onAccent,onAction,onConnect,onImport,onShowHidden,onDemo,onTutorial,mcpTutorialOpen,onMcpTutorialChange,onStorageChanged,onError}:Props){
   return <div className="page-shell settings-page">
     <header className="page-heading"><h2>设置</h2></header>
     <div className="settings-grid">
@@ -25,7 +25,8 @@ export function SettingsPage({state,changingAppearance,onTheme,onAccent,onAction
       <section className="settings-card">
         <header className="settings-card-heading"><h3><Link2/>数据来源</h3></header>
         <div className="flex flex-wrap gap-2">
-          <Button className="rounded-full" onClick={onConnect}>{sourceLabel}</Button>
+          <Button className="rounded-full" onClick={onConnect}>连接微信</Button>
+          <Button variant="outline" className="rounded-full" onClick={onImport}>{sourceLabel}</Button>
           <Button variant="outline" className="rounded-full" onClick={onShowHidden} disabled={!onShowHidden}>隐藏列表</Button>
           <Button variant="ghost" className="rounded-full" onClick={onDemo}>{state.library?.demo?'返回':'演示模式'}</Button>
         </div>

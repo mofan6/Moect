@@ -8,12 +8,21 @@ Moect 2.0.0 · Linux x86_64
   请使用普通桌面用户运行。无需安装 Python、Node.js 或单独配置 Qt。
 
 数据来源
-  点击「打开备份」，选择已经解密的电脑微信 4.x 备份。支持直接选择含有
-  session、message 和 contact 的目录，也可选择包含 decrypted 或 db_storage 的上级目录。
-  如果有 msg 媒体目录，请选择同时包含数据库和 msg 的上一级文件夹。
-  可填写本人 UID 以识别自己的消息和朋友圈。打开备份时不会操作正在运行的微信。
-  本版不直接连接 Linux 微信，不读取原始加密库，不支持直接打开手机迁移包。
-  媒体能否显示取决于这份备份中是否包含本机可读的资源。
+  「连接微信」              保持电脑微信已登录，点击右上角/设置中的「连接微信」，选择账号后点击
+                            「连接并整理」。Moect 会读取本机微信账号数据目录、获取数据库密钥、
+                            解密本地快照并载入会话。当前已支持官方 Linux 版微信 4.1.x；微信
+                            更新后若加密布局变化可能暂时无法取得凭据。
+  权限说明                  Ubuntu 默认 kernel.yama.ptrace_scope=1，普通用户不能读取其它进程的
+                            /proc/<pid>/mem。安装版会在安装时给只读扫描助手设置
+                            cap_sys_ptrace；源码运行时请参考 README 编译 scripts/moect_memscan.c
+                            并执行 sudo setcap cap_sys_ptrace+ep linux_helper/moect_memscan。
+                            没有助手时可用 sudo 运行 Moect，或临时调整 ptrace_scope。
+  「打开备份」              选择已经解密的电脑微信 4.x 备份。支持直接选择含有 session、message
+                            和 contact 的目录，也可选择包含 decrypted 或 db_storage 的上级目录。
+                            如果有 msg 媒体目录，请选择同时包含数据库和 msg 的上一级文件夹。
+                            可填写本人 UID 以识别自己的消息和朋友圈。
+  说明                      Linux 版不读取未解密的原始数据库；可以通过「连接微信」在本地生成
+                            解密快照，也可以打开已有的已解密备份。打开备份时不会操作正在运行的微信。
 
 导出
   会话支持 HTML、TXT、Markdown、JSON、JSONL、CSV、Excel 和 SQLite。
@@ -28,6 +37,10 @@ Moect 2.0.0 · Linux x86_64
   点击左下角「检查更新」会查询 GitHub 最新正式版。发现新版后点击
   「前往 GitHub 发布页」，在浏览器中选 Linux 文件下载。软件不会自动安装。
   网络异常时可点击「重试」。项目地址 https://github.com/mofan6/Moect
+
+已知限制
+  Linux 版暂未移植 .dat 图片的账号 AES 密钥扫描，加密图片可能显示为未解密并保留原文件；
+  文字、文件、语音与各导出格式不受影响。暂不支持「恢复图片读取」和「刷新资源快照」。
 
 本版面向 64 位 Intel / AMD 的 Linux 图形桌面。推荐 Ubuntu 24.04、26.04 或
 Debian 12 及更高版本。便携版依赖系统的图形库、音频库和证书。若系统缺少

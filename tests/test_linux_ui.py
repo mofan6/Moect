@@ -66,6 +66,8 @@ class LinuxUiTests(unittest.TestCase):
                 if(action === 'online_status' || action === 'online_check') result = online;
                 if(action === 'tutorial_status') result = {seen:true};
                 if(action === 'choose_archive') result = {backups:[{id:'unique',name:'合成备份',wxid:'wxid_mock'}]};
+                if(action === 'detect') result = {running:true,accounts:[{id:'acct',name:'合成账号',wxid:'wxid_mock',connected:false}]};
+                if(action === 'connect') result = {job:'connect-job'};
                 if(action === 'open_backup' || action === 'demo'){
                   state.library = {profile:{name:'合成账号',wxid:'wxid_mock'},demo:action==='demo'};
                   state.session_scope = 'test';
@@ -90,7 +92,7 @@ class LinuxUiTests(unittest.TestCase):
         self.page = page
 
     def tearDown(self):
-        blocked = {'detect','connect','startup_reconnect','reconnect','recover_images',
+        blocked = {'startup_reconnect','recover_images',
                    'refresh_assets','update_download','update_apply'}
         self.assertFalse(set(self.page.evaluate('calls.map(c=>c.action)')) & blocked)
         self.assertEqual(self.errors, [])
@@ -119,6 +121,18 @@ class LinuxUiTests(unittest.TestCase):
         expect(mcp).to_be_hidden()
         page.locator('#nav-about').click()
         expect(page.get_by_text('Linux 版支持', exact=False)).to_be_visible()
+
+    def test_connect_dialog_lists_accounts_and_submits(self):
+        page = self.page
+        page.locator('#nav-settings').click()
+        page.get_by_role('button', name='连接微信', exact=True).last.click()
+        connect = page.get_by_role('dialog', name='连接微信', exact=True)
+        expect(connect.get_by_text('已检测到运行中的微信')).to_be_visible()
+        expect(connect.get_by_text('合成账号')).to_be_visible()
+        connect.get_by_role('button', name='连接并整理', exact=True).click()
+        page.wait_for_function("()=>calls.some(c=>c.action==='connect')")
+        self.assertEqual(page.evaluate("calls.find(c=>c.action==='connect').payload"), {'accountId':'acct'})
+        expect(connect).to_be_hidden()
 
     def test_update_checks_only_on_demand_and_opens_official_releases(self):
         page = self.page
