@@ -1,4 +1,4 @@
-# Moect 2.0.0 · Mac 本地备份预览版
+# Moect 2.0.1 · Mac 本地备份预览版
 
 适用于 macOS 14 或更高版本的 M 系列 Mac。如需直接使用，从 [发布页](https://github.com/mofan6/Moect/releases/tag/v2.0.0) 下载 `Moect-2.0.0-macOS-arm64.zip`，解压后将 `Moect.app` 拖入「应用程序」。窗口左下角可检查新版本，再前往 GitHub 下载。应用使用临时签名，未经过 Apple 公证。
 
@@ -22,7 +22,7 @@ Mac 版暂时不能直接连接正在运行的微信，也不支持加密的 iPh
 
 如果解压工具没有保留执行权限，可以在终端输入 `cd `，把解压后的源码文件夹拖进终端，按回车，再运行 `bash Build-Mac.command`。
 
-构建成功后，使用 `dist/Moect.app`。同目录下的 `Moect-2.0.0-macOS-arm64.zip` 是应用压缩包。再次构建前请先移走这两个文件。此工具使用本机临时签名，未使用 Developer ID，也未经过 Apple 公证。请勿作为已公证的安装包分发。
+构建成功后，使用 `dist/Moect.app`。同目录下的 `Moect-2.0.1-macOS-arm64.zip` 是应用压缩包。再次构建前请先移走这两个文件。此工具使用本机临时签名，未使用 Developer ID，也未经过 Apple 公证。请勿作为已公证的安装包分发。
 
 ## 打开资料并导出
 
