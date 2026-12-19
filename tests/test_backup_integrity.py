@@ -95,3 +95,10 @@ class BackupIntegrityTests(unittest.TestCase):
         self.shard.with_name('message_0.db').unlink()
         validate_root(self.base)
         self.assert_count(6)
+
+    def test_empty_wechat_message_db_is_skipped(self):
+        biz = self.shard.with_name('biz_message_0.db')
+        with closing(sqlite3.connect(biz)) as db, db:
+            db.execute('CREATE TABLE TimeStamp (id INTEGER)')
+            db.execute('CREATE TABLE wcdb_builtin_compression_record (id INTEGER)')
+        self.assert_count(12)

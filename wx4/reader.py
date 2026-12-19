@@ -442,6 +442,8 @@ class Wx4Data:
             if shard:
                 tables = self.tables_of(con)
                 if 'Name2Id' not in tables and not any(table.startswith('Msg_') for table in tables):
+                    if con is not None and tables and tables <= {'TimeStamp', 'wcdb_builtin_compression_record'}:
+                        continue
                     raise ValueError(f'消息库 {rel} 无法读取或格式不完整，请检查备份或重新生成快照。')
                 msg_found.append((rel, con))
             elif con is not None and re.fullmatch(r"media_\d*\.db", base):
