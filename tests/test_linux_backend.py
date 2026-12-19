@@ -4,6 +4,7 @@ import io
 import sqlite3
 from contextlib import closing
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,12 +27,55 @@ class OfflineDesktop(unittest.TestCase):
         self.addCleanup(self.service.shutdown)
         self.service.config['export_dir'] = str(self.root/'exports')
 
-    def test_live_connection_and_installer_actions_are_unavailable(self):
-        for action in ('detect', 'connect', 'startup_reconnect', 'reconnect', 'recover_images',
-                       'refresh_assets', 'update_download', 'update_apply'):
+    def test_update_actions_are_unavailable_and_detect_uses_discovered_accounts(self):
+        for action in ('update_download', 'update_apply'):
             with self.subTest(action=action), self.assertRaisesRegex(ValueError, '不支持'):
                 self.service.call(action, {})
-        self.assertEqual(self.service.state()['tasks'], [])
+        account = {'dir_name':'wxid_fixture_ab12', 'wxid':'wxid_fixture',
+                   'path':'/synthetic/account', 'db_storage':'/synthetic/account/db_storage', 'mtime':1}
+        with patch('wx4.paths.list_account_dirs', return_value=[account]), \
+             patch('wx4.key.find_weixin_processes', return_value=[{'pid':1, 'mem_kb':1, 'name':'wechat'}]):
+            detected = self.service.call('detect', {})
+        self.assertTrue(detected['running'])
+        self.assertEqual(len(detected['accounts']), 1)
+        self.assertFalse(detected['accounts'][0]['connected'])
+        self.assertEqual(detected['accounts'][0]['wxid'], 'wxid_fixture')
+
+    def test_connect_creates_live_snapshot_and_logout_keeps_tasks(self):
+        fixture_root = self.root/'fixture-db'
+        fixture(fixture_root, count=4)
+        account = {'dir_name':'wxid_fixture_ab12', 'wxid':USER,
+                   'path':str(self.root/'account'), 'db_storage':str(self.root/'account'/'db_storage'), 'mtime':1}
+        self.service.accounts = {'synthetic-account': account}
+        class FakeExtractor:
+            def __init__(self, db_storage, progress=None, cancel=None):
+                self.db_storage = db_storage
+                self.cancel = cancel or (lambda: None)
+                self.db_files = [{'rel':'session/session.db'}]
+                self.stats = {}
+            def extract(self, save_to=None):
+                Path(save_to).write_text(json.dumps({
+                    '_db_storage': self.db_storage,
+                    'session/session.db': {'enc_key': '11'*32, 'salt': '22'*16},
+                }), encoding='utf-8')
+                return {'session/session.db': '11'*32}
+        def fake_decrypt(keys, db_storage, destination, progress=None, cancel=None):
+            if progress: progress('copy')
+            shutil.copytree(fixture_root, destination)
+            return {'ok': list(keys), 'failed': [], 'skipped': []}
+        with patch('wx4.key.KeyExtractor', FakeExtractor), \
+             patch('wx4.decrypt.decrypt_all', side_effect=fake_decrypt), \
+             patch('wx4.key.find_weixin_processes', return_value=[]):
+            job = self.service.call('connect', {'accountId':'synthetic-account'})['job']
+            self.service.pool.submit(lambda: None).result(timeout=30)
+            task = next(t for t in self.service.config['tasks'] if t['id'] == job)
+            self.assertEqual(task['status'], 'completed', task['detail'])
+            live = self.service.state()['library']
+            self.assertTrue(live['live'])
+            self.assertEqual(self.service.call('sessions', {})[0]['username'], SESSION)
+            self.service.call('logout', {})
+            self.assertIsNone(self.service.state()['library'])
+            self.assertTrue(any(t['id'] == job for t in self.service.config['tasks']))
 
     def test_backup_and_demo_all_eight_exports_and_restore(self):
         db = self.root/'合成备份'/'db_storage'

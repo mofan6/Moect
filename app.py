@@ -23,6 +23,7 @@ UI = BASE/'ui-qce'
 FOLDER_ACTIONS = {
     'choose_archive':'选择已解密备份', 'choose_incremental':'选择之前导出的归档目录',
     'choose_output':'选择导出位置', 'choose_cache':'选择缓存位置', 'choose_diagnostics':'选择诊断文件保存位置',
+    'choose_storage':'选择微信账号数据目录',
 }
 
 
@@ -145,6 +146,8 @@ class Bridge(QObject):
                 result = self.picker.inspect(folder)
             elif action == 'open_backup':
                 result = self.picker.load(svc, payload)
+            elif action == 'choose_storage':
+                result = svc.add_storage(folder)
             elif action == 'choose_incremental':
                 result = svc.preview_incremental(folder=folder, request=payload.get('request'))
             elif action == 'choose_cache':

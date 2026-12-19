@@ -31,6 +31,7 @@ from .config_file import ConfigFile
 from .export_options import export_preferences,is_system_message
 from .themes import ACCENT_IDS,palette,accent_choices
 from .archive_packaging import archive_files, public_options, update_options, export_options, package_folder, folder_sizes
+from .diagnostics import ConnectionProblem, environment
 from .online import OnlineChannel, github_check
 from .streaming import run_export_workers
 from . import incremental, storage
@@ -194,10 +195,13 @@ class Service:
         self.lock = threading.RLock()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='archive-jobs')
         self.events = {}
+        self.accounts = {}
         self._moments_preview_cache={}
         self._session_snapshot = None
         self._library_epoch = 0
         self._incremental = {}
+        self._startup_reconnect_done = False
+        self._startup_reconnect_result = None
         self._storage_epoch = 0
         self._closed=False
         self._maintenance=False
@@ -292,6 +296,7 @@ class Service:
                                       for kind in ('app','moments','stickers','favorites')}
         self.config.pop('asset_tutorials',None)
         self.config.pop('app_onboarding_seen',None)
+        self._startup_reconnect_allowed = self.config['tutorials_seen']['app']==TUTORIAL_REVISION
         self.online=OnlineChannel(self)
         if self._startup_storage_limit or self._storage_history_pending:
             self._schedule_storage_check(10)
@@ -406,7 +411,7 @@ class Service:
                     'favorites_help_hidden':self.config['favorites_help_hidden'],
                     'library':dict(name=lib.get('profile',{}).get('name') or lib['name'],
                                    profile=lib.get('profile',{}),demo=lib.get('demo', False),
-                                   live=False,assets_revision=self._assets_revision(),
+                                   live=bool(lib.get('account_dir')),assets_revision=self._assets_revision(),
                                    data_revision=hashlib.sha256((lib.get('root','')+lib.get('assets_revision','')+lib.get('media_revision','')).encode()).hexdigest()[:16],
                                    imported_at=lib.get('imported_at','')) if lib else None,
                     'tasks': [self.public_task(t) for t in reversed(self.config['tasks'])]}
@@ -633,6 +638,13 @@ class Service:
         self._moments_preview_cache.clear()
         self._session_snapshot = None
         self._incremental = {}
+        self._startup_reconnect_result = None
+        cancelled = False
+        for task in self.config['tasks']:
+            if task['kind'] in ('connect','refresh_assets','recover_images') and task['status'] in ('queued','running'):
+                cancelled |= self._cancel_task(task)
+        if cancelled:
+            self.save()
 
     def _switch_archive(self, library):
         # Under self.lock. Do not expose a different account if saving the choice fails.
@@ -650,7 +662,167 @@ class Service:
     def logout(self):
         with self.lock:
             self._switch_archive(None)
+            self.accounts.clear()
         return self.state()
+
+    def startup_reconnect(self):
+        # Make reconnect once per process, not once per React mount.
+        with self.lock:
+            if self._startup_reconnect_done:
+                return self._startup_reconnect_result or {'skipped': True}
+            self._startup_reconnect_done = True
+            if not self._startup_reconnect_allowed:
+                return {'skipped': True}
+            lib = self.library
+            # A first installation, an imported backup, demo mode or an explicit
+            # logout has no previously connected live account to refresh.
+            if not lib or lib.get('demo') or not lib.get('account_dir'):
+                return {'skipped': True}
+            if any(t['kind'] == 'connect' and t['status'] in ('queued', 'running') for t in self.config['tasks']):
+                return {'skipped': True}
+            detected = self.detect()
+            if not detected['running']:
+                return {'notice': '请先打开并登录电脑微信，再连接并整理。'}
+            wanted = os.path.normcase(os.path.abspath(lib['account_dir']))
+            account_id = next((i for i, a in self.accounts.items()
+                               if os.path.normcase(os.path.abspath(a['path'])) == wanted), None)
+            # A manually selected data directory might be outside WeChat's
+            # discovery roots. Reuse that exact directory, never another account.
+            if not account_id and (Path(lib['account_dir'])/'db_storage').is_dir():
+                account_id = self.add_storage(lib['account_dir'])['id']
+            if not account_id:
+                return {'notice': '未找到上次连接的微信数据目录，请重新选择账号。'}
+            self._startup_reconnect_result = self.connect(account_id)
+            return self._startup_reconnect_result
+
+    def reconnect(self):
+        """Explicit refresh always creates a fresh snapshot of this exact account."""
+        with self.lock:
+            lib = self.library
+            if not lib:
+                raise ValueError('请先连接微信。')
+            if lib.get('demo') or not lib.get('account_dir'):
+                return {'reload': True}
+            if any(t['kind'] in ('connect', 'refresh_assets', 'recover_images') and t['status'] in ('queued', 'running') for t in self.config['tasks']):
+                raise ValueError('正在连接或整理微信，请等待当前任务完成。')
+            if not self.detect()['running']:
+                raise ValueError('请先打开并登录电脑微信。')
+            wanted = os.path.normcase(os.path.abspath(lib['account_dir']))
+            account_id = next((i for i, a in self.accounts.items()
+                               if os.path.normcase(os.path.abspath(a['path'])) == wanted), None)
+            if not account_id:
+                account_id = self.add_storage(lib['account_dir'])['id']
+            return self.connect(account_id)
+
+    def detect(self):
+        from wx4 import key, paths
+        found = paths.list_account_dirs()
+        self.accounts = {hashlib.sha256(a['db_storage'].encode()).hexdigest()[:16]: a for a in found}
+        def label(i, a):
+            lib = self.library or {}
+            profile = lib.get('profile', {}) if lib.get('account_dir') == a['path'] else {}
+            return {'id': i, 'name': profile.get('name') or '微信账号',
+                    'wxid': profile.get('alias') or a['wxid'], 'avatar_url': profile.get('avatar_url', ''),
+                    'connected': bool(lib.get('account_dir') and os.path.normcase(os.path.abspath(lib['account_dir'])) == os.path.normcase(os.path.abspath(a['path'])))}
+        return {'running': bool(key.find_weixin_processes()),
+                'accounts': [label(i, a) for i, a in self.accounts.items()]}
+
+    def add_storage(self, directory):
+        from wx4 import paths
+        found = paths.selected_account_dirs(directory)
+        accounts = []
+        for account in found:
+            token = hashlib.sha256(account['db_storage'].encode()).hexdigest()[:16]
+            self.accounts[token] = account
+            accounts.append({'id': token, 'name': '微信账号', 'wxid': account['wxid']})
+        return accounts[0] if len(accounts) == 1 else {'accounts': accounts}
+
+    def connect(self, account_id):
+        with self.lock:
+            if account_id not in self.accounts:
+                raise ValueError('请重新检测并选择微信账号。')
+            if any(t['kind'] == 'connect' and t['status'] in ('queued', 'running') for t in self.config['tasks']):
+                raise ValueError('正在连接并整理微信，请等待当前任务完成。')
+            account = dict(self.accounts[account_id])
+            job = self._new_job('connect', '连接微信 · ' + account['dir_name'])
+            job['demo'] = False
+            epoch = self._library_epoch
+        def check_connection():
+            self._check(job)
+            with self.lock:
+                if epoch != self._library_epoch:
+                    raise Cancelled()
+        def work():
+            from wx4 import key, decrypt
+            check_connection()
+            slot = self.storage_root/'archives'/account_id
+            slot.mkdir(parents=True, exist_ok=True)
+            keys_file = slot/'keys.json'
+            self._update(job, progress=8, stage='keys', diagnostic=environment(key.find_weixin_processes()), detail='正在获取本机微信的读取凭据…')
+            def key_progress(message):
+                check_connection()
+            ex = key.KeyExtractor(account['db_storage'], progress=key_progress, cancel=check_connection)
+            ex.extract(save_to=str(keys_file))
+            check_connection()
+            keys = {k: v for k, v in key.load_keys(str(keys_file)).items() if not k.startswith('_')}
+            if not keys:
+                if not ex.db_files:
+                    raise ConnectionProblem('所选账号目录没有可读取的微信 4.x 数据库，请检查数据位置和权限。', 'no_databases')
+                denied = sum(bool(item.get('error')) for item in ex.stats.get('scan', []))
+                if denied:
+                    raise ConnectionProblem('检测到微信，但读取微信进程被拒绝。请以与微信相同的权限运行 Moect，或配置带 cap_sys_ptrace 的只读扫描助手。', 'process_access_denied', {'denied_processes': denied})
+                raise ConnectionProblem('未取得与所选数据库匹配的读取凭据。请确认登录账号与目录一致；当前微信版本也可能改变了凭据的内存布局，可导出诊断信息排查。恢复图片不会解决数据库连接问题。', 'no_matching_keys', {'database_count': len(ex.db_files)})
+            destination = slot/('snapshot_' + job['id'][:12])
+            self._update(job, progress=45, stage='snapshot', detail='正在创建本地聊天快照…')
+            n = 0
+            def dec_progress(message):
+                nonlocal n
+                check_connection(); n += 1
+                self._update(job, progress=min(90, 45+int(45*n/max(1,len(keys)))), detail='正在整理聊天数据库…')
+            try:
+                res = decrypt.decrypt_all(keys, account['db_storage'], str(destination), progress=dec_progress, cancel=check_connection)
+                check_connection()
+                required = {'会话库': bool(list(destination.rglob('session.db'))), '消息库': bool(list(destination.rglob('message_*.db')))}
+                missing = [name for name, present in required.items() if not present]
+                if missing:
+                    raise ConnectionProblem('连接后的快照缺少' + '、'.join(missing) + '。读取凭据可能不完整，或这些数据库未能复制解密；可导出诊断文件排查。',
+                                            'snapshot_missing_databases', {'missing': missing, 'resolved_databases': len(keys),
+                                            'failed_databases': len(res['failed']), 'skipped_databases': len(res.get('skipped', []))})
+                try:
+                    validate_root(destination)
+                except ValueError as error:
+                    raise ConnectionProblem('聊天快照未能通过数据库校验，请重新连接或导出诊断文件。',
+                                            'snapshot_invalid', {'resolved_databases': len(keys), 'failed_databases': len(res['failed'])}) from error
+                self._update(job, stage='load')
+                lib = dict(name=account['dir_name'], root=str(destination), wxid=account['wxid'],
+                           account_dir=account['path'], storage_root=str(self.storage_root), imported_at=datetime.now().strftime('%Y-%m-%d %H:%M'))
+                archive = Archive(lib)
+                try:
+                    sessions = archive.sessions()
+                    if not sessions:
+                        raise ValueError('快照中没有可用会话，请检查账号或重新同步。')
+                    self.hydrate_profile(archive, lib)
+                    self._update(job, title='连接微信 · ' + lib['name'])
+                finally:
+                    archive.close()
+                failed = len(res['failed'])
+                resolved = {name.replace('\\', '/') for name in keys}
+                missing_media = sum(Path(item['rel']).name.startswith('media_') and item['rel'].replace('\\', '/') not in resolved for item in ex.db_files)
+                with self.lock:
+                    check_connection()
+                    self._library_epoch += 1
+                    self._moments_preview_cache.clear()
+                    self._session_snapshot = None
+                    self._demo_previous = None
+                    self.library = lib; self.config['library'] = lib
+                self._update(job, diagnostic={**job.get('diagnostic', {}), 'media_databases_missing': missing_media},
+                             detail='已连接，找到 %d 个会话%s%s' % (len(sessions), ('；%d 个数据库未能处理' % failed) if failed else '',
+                                ('；%d 个语音数据库尚无可用读取凭据，部分语音可能缺失' % missing_media) if missing_media else ''))
+            except BaseException:
+                shutil.rmtree(destination, ignore_errors=True)
+                raise
+        self._submit_jobs([(job, work)])
+        return {'job': job['id']}
 
     def import_archive(self, path, *, media_dir=None, wxid=''):
         with self.cache_access():
@@ -1690,6 +1862,11 @@ class Service:
                   'cancel_incremental_preview':lambda:self.cancel_incremental_preview(payload.get('request')),
                   'start_incremental':lambda:self.start_incremental(payload.get('token'), payload.get('direction','both')),
                   'logout':self.logout,
+                  'detect':self.detect,
+                  'connect':lambda:self.connect(payload.get('accountId')),
+                  'add_storage':lambda:self.add_storage(payload.get('path')),
+                  'reconnect':self.reconnect,
+                  'startup_reconnect':self.startup_reconnect,
                   'avatar':lambda:self.avatar(payload.get('url')),
                   'sessions':self.sessions, 'messages':lambda:self.messages(payload),
                   'hidden_sessions':lambda:self.hidden_sessions(payload.get('scope')),
