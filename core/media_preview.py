@@ -3,15 +3,32 @@ import base64
 import hashlib
 import io
 import json
+import os
 import time
 from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageOps
 
 from wx4.message_schema import message_table
 from .resources import ResourceStore
 from .paths import atomic_write_bytes
 from .avatars import image_type
-from .media_codec import is_flac_message, valid_image
+from .media_codec import is_flac_message, raster_payload, valid_image
+
+
+def cached_media_file(folder, name):
+    """Only follow relative manifest paths that resolve inside this cache."""
+    if not isinstance(name, str) or not name:
+        return None
+    try:
+        relative = Path(name)
+        if relative.anchor or '..' in relative.parts:
+            return None
+        path = (folder / relative).resolve()
+        if path.is_relative_to(folder.resolve()) and path.is_file():
+            return path
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
 
 
 def _cached(cache):
@@ -19,8 +36,8 @@ def _cached(cache):
         result = json.loads(cache.read_text(encoding='utf-8'))
         if not isinstance(result, dict) or result.get('kind') not in ('image','audio'):
             return None
-        path = (cache.parent/result['path']).resolve()
-        if path.is_relative_to(cache.parent.resolve()) and path.is_file():
+        path = cached_media_file(cache.parent, result.get('path'))
+        if path:
             info = path.stat()
             if info.st_size and result.get('stamp') == [info.st_size, info.st_mtime_ns]:
                 return result
@@ -54,7 +71,7 @@ def _unchanged_preview(result, data, session):
         directory = (attach/relative).resolve()
         return (0 <= time.time()-checked < 60 and directory.is_relative_to(attach)
                 and directory.stat().st_mtime_ns == stamp)
-    except (OSError, KeyError, TypeError, ValueError):
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
         return False
 
 
@@ -62,22 +79,89 @@ def _write_preview(path, data, *, media=False):
     atomic_write_bytes(path, data)
 
 
+_IMAGE_ERRORS = (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError)
+_PREVIEW_LIMIT = 8 * 1024 * 1024
+
+
+def _thumbnail(image, side, quality, *, keep_alpha=False):
+    # Convert palette / colour-key transparency before resampling its edges.
+    if image.has_transparency_data and image.mode != 'RGBA':
+        image = image.convert('RGBA')
+    image.thumbnail((side, side))
+    ImageOps.exif_transpose(image, in_place=True)
+    output = io.BytesIO()
+    if keep_alpha:
+        image.save(output, 'PNG')
+        if output.tell() > _PREVIEW_LIMIT:
+            # One smaller preview keeps transparency even for noisy RGBA photos.
+            image.thumbnail((1200, 1200))
+            output = io.BytesIO()
+            image.save(output, 'PNG')
+    else:
+        if image.mode == 'RGBA':
+            background = Image.new('RGB', image.size, 'white')
+            background.paste(image, mask=image.getchannel('A'))
+            image = background
+        elif image.mode != 'RGB':
+            image = image.convert('RGB')
+        image.save(output, 'JPEG', quality=quality)
+    return output.getvalue()
+
+
+def jpeg_thumbnail(folder, name, side, quality):
+    path = cached_media_file(folder, name)
+    if not path:
+        return None
+    try:
+        with Image.open(path) as image:
+            return _thumbnail(image, side, quality)
+    except _IMAGE_ERRORS:
+        return None
+
+
+def cached_thumbnail(path, side):
+    try:
+        with path.open('rb') as stream:
+            blob = stream.read(128 * 1024 + 1)
+        if len(blob) > 128 * 1024 or not blob.endswith(b'\xff\xd9'):
+            return None
+        with Image.open(io.BytesIO(blob), formats=('JPEG',)) as image:
+            if max(image.size) > side:
+                return None
+            image.load()
+        return blob
+    except _IMAGE_ERRORS:
+        return None
+
+
 def image_response(blob, max_dimension=1200):
     kind = image_type(blob)
+    invalid = {'notice': '该图片暂时无法预览。'}
     if not kind:
-        return {'notice': '该图片暂时无法预览。'}
+        return invalid
+    if kind[0] in ('jpg', 'png'):
+        blob = raster_payload(blob)
+        if not blob:
+            return invalid
     mime, notice = kind[1], ''
-    with Image.open(io.BytesIO(blob)) as image:
-        animated = getattr(image, 'is_animated', False)
-        if (not animated and max(image.size) > max_dimension) or len(blob) > 8 * 1024 * 1024:
-            image.seek(0)
-            image.thumbnail((max_dimension, max_dimension))
-            output = io.BytesIO()
-            image.convert('RGB').save(output, format='JPEG', quality=85)
-            blob, mime = output.getvalue(), 'image/jpeg'
-            if animated:
-                notice = '动画较大，预览显示首帧。'
-    if len(blob) > 8 * 1024 * 1024:
+    try:
+        if kind[0] == 'png':
+            # load() alone can accept damaged PNG chunks.
+            with Image.open(io.BytesIO(blob)) as png:
+                png.verify()
+        with Image.open(io.BytesIO(blob)) as image:
+            animated = getattr(image, 'is_animated', False)
+            if (not animated and max(image.size) > max_dimension) or len(blob) > _PREVIEW_LIMIT:
+                alpha = kind[0] == 'png' and image.has_transparency_data
+                blob = _thumbnail(image, max_dimension, 85, keep_alpha=alpha)
+                mime = 'image/png' if alpha else 'image/jpeg'
+                if animated:
+                    notice = '动画较大，预览显示首帧。'
+            elif kind[0] in ('jpg', 'png'):
+                image.load()
+    except _IMAGE_ERRORS:
+        return invalid
+    if len(blob) > _PREVIEW_LIMIT:
         return {'notice': '该资源较大，请导出后查看。'}
     return {'url': 'data:' + mime + ';base64,' + base64.b64encode(blob).decode('ascii'),
             'kind': 'image', 'notice': notice}
@@ -138,7 +222,10 @@ def preview(archive, library, payload, destination, cancel):
             notice = enriched.get('resource_notice') or '当前备份中没有可预览的资源。'
             return {'notice': notice}
         if result is not cached:
-            info = (folder/result['path']).stat()
+            try:
+                info = (folder/result['path']).stat()
+            except OSError:
+                return {'notice': '预览缓存不可用，请重试。'}
             result['stamp'] = [info.st_size, info.st_mtime_ns]
             if hasattr(store, 'preview_dir'):
                 try:
@@ -147,22 +234,30 @@ def preview(archive, library, payload, destination, cancel):
                     result['watch'] = [str(directory.relative_to(attach)), directory.stat().st_mtime_ns, time.time()]
                 except (OSError, ValueError, TypeError):
                     pass
-            atomic_write_bytes(cache, json.dumps(result).encode())
-    path = (folder/result['path']).resolve()
-    if not path.is_relative_to(folder.resolve()) or not path.is_file():
-        cache.unlink(missing_ok=True)
-        return {'notice': '预览缓存已清理，请重试。'}
+            try:
+                atomic_write_bytes(cache, json.dumps(result).encode())
+            except OSError:
+                pass  # The image can still be shown without a reusable cache entry.
     cancel()
-    if path.stat().st_size > (8 if result['kind'] == 'audio' else 32) * 1024**2:
-        return {'notice': '该资源较大，请导出后查看。'}
-    blob = path.read_bytes()
+    path = cached_media_file(folder, result['path'])
+    if not path:
+        return {'notice': '预览缓存不可用，请重试。'}
+    limit = _PREVIEW_LIMIT if result['kind'] == 'audio' else 32 * 1024**2
+    try:
+        with path.open('rb') as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if size > limit:
+                return {'notice': '该资源较大，请导出后查看。'}
+            blob = stream.read(size + 1)
+    except OSError:
+        return {'notice': '预览缓存不可用，请重试。'}
+    if not blob or len(blob) != size:
+        return {'notice': '预览缓存已变化，请重试。'}
     if result['kind'] == 'image':
         response = image_response(blob)
         if result.get('role')=='thumbnail' and not response.get('notice'):
             response['notice']='当前仅显示缩略图。'
         return response
     mime = 'audio/flac' if result.get('mime') == 'audio/flac' else 'audio/wav'
-    if len(blob) > 8 * 1024 * 1024:
-        return {'notice': '该资源较大，请导出后查看。'}
     return {'url': 'data:' + mime + ';base64,' + base64.b64encode(blob).decode('ascii'),
             'kind': result['kind'], 'notice': ''}
