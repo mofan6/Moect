@@ -1,13 +1,13 @@
-"""Build a checkpoint from a verified prefix of an older Moect HTML export."""
+"""Build a checkpoint from a verified prefix of an older Moect export."""
 import re
 from contextlib import closing
 
 from wx4.game_emojis import from_hash
 from .export_options import is_system_message
-from .exporting import file_references
+from .exporting import file_references, message_tree
 from .incremental_source import CHANGED, SourceCheck
 
-from .incremental_media import INVALID, read_chunk
+from .incremental_media import INVALID, gap, read_chunk
 
 UNCONFIRMED = '旧归档中没有足以确认账号归属的消息，请用当前版本重新导出该会话。'
 IDENTITY = ('session', 'shard', 'local_id', 'server_id', 'create_time', 'sender_wxid', 'type', 'raw_type', 'kind')
@@ -15,6 +15,23 @@ IDENTITY = ('session', 'shard', 'local_id', 'server_id', 'create_time', 'sender_
 
 def _saved(path, manifest, cancel):
     """Read one bounded data chunk at a time. Never load the viewer or execute JavaScript."""
+    if path.suffix in ('.json', '.jsonl'):
+        from collections import Counter
+        from .json_records import iter_records
+        stats = Counter()
+        with closing(iter_records(path, manifest['count'], cancel)) as history:
+            for row in history:
+                manifest['gaps'] |= gap(row)
+                if stamp := row.get('create_time'):
+                    manifest['start_time'] = manifest['start_time'] or stamp
+                    manifest['end_time'] = stamp
+                for item in message_tree(row):
+                    stats.update(r['status'] for r in item.get('resources', ()))
+                    if item.get('resource_status') in ('missing', 'skipped'):
+                        stats[item['resource_status']] += 1
+                yield row
+        manifest['resource_summary'] = dict(stats)
+        return
     total = 0
     for chunk in manifest['chunks']:
         cancel()
@@ -82,6 +99,9 @@ def upgrade(path, manifest, archive, cancel, filenames=None):
                 raise ValueError(UNCONFIRMED)
 
     check = SourceCheck()
-    for _ in check.pending(prefix(), cancel):
-        pass
+    try:
+        for _ in check.pending(prefix(), cancel):
+            pass
+    except (TypeError, KeyError, AttributeError, RecursionError):
+        raise ValueError(INVALID) from None
     return check.checkpoint()

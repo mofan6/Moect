@@ -1,4 +1,4 @@
-"""Fill holes in previous HTML chunks during the existing history check."""
+"""Fill attachment gaps during the existing history check."""
 import json
 from contextlib import closing, contextmanager
 
@@ -6,7 +6,7 @@ from .incremental_source import CHANGED
 from .paths import is_link
 from .streaming import write_payload
 
-INVALID = '旧归档的消息分片不完整或格式无效，请使用原始 HTML 归档。'
+INVALID = '旧归档的消息分片或数据文件不完整，请使用原始归档。'
 UNAVAILABLE = '待补的本地附件已变化，请重新核对后再更新。'
 FAILURES = ('missing', 'encrypted', 'corrupt', 'unsupported')
 
@@ -44,6 +44,8 @@ def read_chunk(path, chunk):
 
 
 def may_have_gaps(view):
+    if 'gaps' in view:
+        return view['gaps']
     old = any(view['resource_summary'].get(k) for k in FAILURES)
     return any(chunk.get('gaps', old) for chunk in view['chunks'])
 
@@ -67,7 +69,7 @@ def _replace(row, found, prefix, summary):
 
 
 @contextmanager
-def watch_history(source, path, view, store, *, expected=None, prefix='', progress=None):
+def watch_history(source, path, view, store, *, expected=None, prefix='', progress=None, patches=None):
     """Join ordered gaps to source rows. Hold one chunk, never a full conversation."""
     planned = {}
     session = view['session']
@@ -75,6 +77,15 @@ def watch_history(source, path, view, store, *, expected=None, prefix='', progre
     selected = {number for number, _ in expected} if applying else None
 
     def gaps():
+        if path.suffix in ('.json', '.jsonl'):
+            from .json_records import iter_records
+            with closing(iter_records(path, view['count'], store.cancel)) as history:
+                for offset, row in enumerate(history):
+                    if gap(row) and (not applying or (0, offset) in expected):
+                        yield (0, offset), row
+                        if applying:
+                            patches[offset] = {k:row[k] for k in ('resources', 'resource_notice') if k in row}
+            return
         for number, chunk in enumerate(view['chunks']):
             if not chunk.get('gaps', True) or (applying and number not in selected):
                 continue

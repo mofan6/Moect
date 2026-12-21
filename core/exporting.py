@@ -9,10 +9,11 @@ from datetime import datetime
 from pathlib import Path
 from posixpath import relpath
 from urllib.parse import quote
-from .streaming import buffered_text_writer, export_writes, json_line, write_payload
+from .streaming import buffered_text_writer, export_writes, write_payload
 from .resources import ResourceStore
 from .version import VERSION,APP_NAME
 from .incremental_media import gap, watch_history
+from . import incremental_json
 from .export_options import export_preferences,is_system_message
 from .themes import theme_archive,archive_viewer_template,archive_theme
 from .inline_faces import ArchiveFaces
@@ -255,7 +256,7 @@ def materialize_forward(msg,folder,template,exported_at,cancel):
 
 
 def export_session(archive, session, options, folder, viewer_assets, progress, cancel, status=None,
-                   scan_progress=None, *, batch=False, batch_media=None, html_update=None):
+                   scan_progress=None, *, batch=False, batch_media=None, update=None):
     fmt = options.get('format', 'html')
     if fmt not in FORMATS:
         raise ValueError('不支持的导出格式')
@@ -263,7 +264,7 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
     stem = safe_name(title) + '_' + hashlib.sha256(session['username'].encode()).hexdigest()[:8]
     count = 0
     first_time = last_time = None
-    prefix = html_update.prefix if html_update else ''
+    prefix = update.prefix if update else ''
     if prefix:
         out = folder / 'data'
     elif fmt == 'sqlite' or (fmt == 'html' and batch):
@@ -283,15 +284,16 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
                                       remote_media=preferences['allow_remote_media'], batch_media=batch_media,
                                       write=write, media_folder='media' if fmt=='sqlite' else 'resources')
             stack.callback(resources.close)
-            if html_update and html_update.repairs:
-                stack.enter_context(watch_history(html_update.source, html_update.path, html_update.previous, resources,
-                                                 expected=html_update.repairs, prefix=prefix, progress=html_update.progress))
+            if update and update.repairs:
+                stack.enter_context(watch_history(update.source, update.path, update.previous, resources,
+                                                 expected=update.repairs, prefix=prefix, progress=update.progress,
+                                                 patches=update.patches))
 
         processed = 0
         def on_scan(scanned):
             scan_progress(scanned, processed)
 
-        tracking = {'source_check': html_update.source} if html_update else {}
+        tracking = {'source_check': update.source} if update else {}
         messages = archive.messages(session['username'], options, cancel=cancel, for_export=True,
                                     on_scan=on_scan if scan_progress is not None else None, **tracking)
         # An interrupted writer can retain its input iterator past the database lifetime.
@@ -320,6 +322,18 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
         if fmt == 'sqlite':
             path = out/ARCHIVE_NAME
             count = write_sqlite_session(path, session, records(), readable_text, progress, cancel)
+        elif fmt in incremental_json.FORMATS:
+            path = folder / (update.path.name if prefix else stem + '.' + fmt)
+            media_prefix = prefix or out.name + '/'
+            if options.get('_partial'):
+                meta['partial'] = True
+
+            def documents():
+                for msg in records():
+                    portable_paths(msg, media_prefix)
+                    yield clean(msg)
+
+            count = incremental_json.write_document(path, meta, documents(), update, progress, cancel)
         elif fmt == 'xlsx':
             from .excel_export import write_excel
             path = folder/(stem + '.xlsx')
@@ -346,25 +360,23 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
                         portable_paths(record, prefix)
                     yield record
             chunks, count = write_html_chunks(out, 'c', html_records(), progress, write,
-                                              split_at=html_update.before if html_update else 0)
+                                              split_at=update.before if update else 0)
             # Forwarded pages are standalone viewers and need a local face script.
             local_faces = not prefix or any(out.glob('forward_*.html'))
             if not local_faces:
-                faces.names.difference_update(html_update.info['faces'])
+                faces.names.difference_update(update.info['faces'])
             face_paths = faces.write(out, script=local_faces)
             manifest = dict(**meta, count=count, chunks=chunks,
                             resource_summary=resources.stats if resources else {})
             if options.get('_partial'):
                 manifest['partial'] = True
-            if not html_update:
+            if not update:
                 config = json.dumps(manifest, ensure_ascii=False).replace('<', '\\u003c')
                 (out / 'index.html').write_text(template.replace('__MANIFEST__', config), encoding='utf-8')
             path = out / 'index.html'
         else:
             path = folder / (stem + '.' + fmt)
             with buffered_text_writer(path, encoding='utf-8-sig' if fmt=='csv' else 'utf-8') as writer:
-                if fmt=='json': writer.write('{"metadata":' + json.dumps(meta, ensure_ascii=False) + ',"messages":[')
-                if fmt=='jsonl': writer.write(json_line({'metadata':meta}))
                 if fmt in ('txt','md'):
                     heading = '# ' + markdown_escape(title) if fmt=='md' else title
                     writer.write(heading + '\n' + ('演示数据 · ' if meta['demo'] else '') + '由 '+APP_NAME+' 导出\n\n')
@@ -372,14 +384,8 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
                     csv_writer = csv.writer(writer)
                     csv_writer.writerow(['时间','会话','发送者','类型','内容','消息ID'])
                 for msg in records():
-                    # Non-HTML exports keep resources next to the document. JSON
-                    # paths are relative to the document, not the assets directory.
-                    prefix=out.name+'/'
-                    portable_paths(msg,prefix)
-                    if fmt=='json':
-                        writer.write((',' if count else '') + json.dumps(clean(msg), ensure_ascii=False))
-                    elif fmt=='jsonl': writer.write(json_line(clean(msg)))
-                    elif fmt=='csv':
+                    portable_paths(msg, out.name+'/')
+                    if fmt=='csv':
                         identifier = str(msg['server_id'])
                         fields = (msg['time_str'], title, msg['sender'], msg['type_name'], readable_text(msg))
                         csv_writer.writerow([*(csv_cell(v) for v in fields),
@@ -392,7 +398,6 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
                         writer.write(f"[{msg['time_str']}] {msg['sender']}\n{readable_text(msg)}\n\n")
                     count += 1
                     if count % 200 == 0: progress(count)
-                if fmt=='json': writer.write('],"count":'+str(count)+'}')
         cancel()
         progress(count)
         result = dict(name=title, count=count, path=str(path), format=fmt,
@@ -401,10 +406,15 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
         if fmt == 'sqlite':
             result['sqlite_session'] = session['username']
     # The asynchronous writer and the resource report must be closed before hashing.
-    if html_update:
+    if update:
         if status:
             status('正在核对归档文件…')
-        html_update.finish(out, template, manifest, face_paths, cancel)
+        if fmt == 'html':
+            update.finish(out, template, manifest, face_paths, cancel)
+        else:
+            update.finish_document(out, result, cancel)
+            if not update.previous:
+                result['_state'] = incremental_json.state(update.manifest)
     return result
 
 
@@ -452,4 +462,7 @@ def export_index(folder, records, demo=False,theme=None, *, directory=False, fai
     if failures:
         content += '<h2>未能导出的会话</h2><ul>' + ''.join(
             '<li>'+html.escape(name)+'</li>' for name in failures) + '</ul>'
-    (folder/'index.html').write_text(theme_archive(content,theme), encoding='utf-8')
+    page = theme_archive(content,theme).encode('utf-8')
+    if records and all('_state' in r for r in records):
+        page = incremental_json.seal(page, [r.pop('_state') for r in records])
+    (folder/'index.html').write_bytes(page)
