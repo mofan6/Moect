@@ -254,6 +254,16 @@ class MediaUpdateTests(unittest.TestCase):
             payload['retry'] = True
             self.assertEqual(image(), png(36))
 
+    def test_preview_rechecks_a_directory_that_grew_in_the_same_tick(self):
+        with closing(Archive(self.library)) as archive:
+            root = Path(archive.data.attach_dir(SESSION)).resolve()
+            folder = self.images.resolve()
+            info = folder.stat()
+            watch = [str(folder.relative_to(root)), [info.st_mtime_ns, info.st_size], media_preview.time.time()]
+            self.assertTrue(media_preview._unchanged_preview({'watch':watch}, archive.data, SESSION))
+            watch[1][1] -= 1
+            self.assertFalse(media_preview._unchanged_preview({'watch':watch}, archive.data, SESSION))
+
     def test_preview_upgrades_compressed_copy_and_never_downgrades_a_good_original(self):
         cached = self.images/(self.digest+'_c.png')
         cached.write_bytes(png(8))

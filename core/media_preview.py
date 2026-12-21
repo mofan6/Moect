@@ -62,6 +62,12 @@ def _quality(item):
     return 1 if item.get('quality') == 'cached' else 2
 
 
+def _directory_stamp(directory):
+    # On Linux a new sibling can change a directory's size within the same clock tick.
+    info = directory.stat()
+    return [info.st_mtime_ns, info.st_size]
+
+
 def _unchanged_preview(result, data, session):
     # Directory changes catch a newly downloaded sibling without rebuilding a file
     # index on every click. Periodically recheck other locations as well.
@@ -70,7 +76,7 @@ def _unchanged_preview(result, data, session):
         attach = Path(data.attach_dir(session)).resolve()
         directory = (attach/relative).resolve()
         return (0 <= time.time()-checked < 60 and directory.is_relative_to(attach)
-                and directory.stat().st_mtime_ns == stamp)
+                and _directory_stamp(directory) == stamp)
     except (OSError, KeyError, TypeError, ValueError, RuntimeError):
         return False
 
@@ -231,7 +237,7 @@ def preview(archive, library, payload, destination, cancel):
                 try:
                     attach = Path(archive.data.attach_dir(session)).resolve()
                     directory = store.preview_dir.resolve()
-                    result['watch'] = [str(directory.relative_to(attach)), directory.stat().st_mtime_ns, time.time()]
+                    result['watch'] = [str(directory.relative_to(attach)), _directory_stamp(directory), time.time()]
                 except (OSError, ValueError, TypeError):
                     pass
             try:
