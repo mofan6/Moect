@@ -10,7 +10,6 @@ from playwright.sync_api import expect
 
 from core.data import Archive
 from core.incremental_source import SourceCheck
-from tests import test_release125_ui as ui
 from tests.test_core import SESSION, fixture
 
 
@@ -80,18 +79,45 @@ class PreviewPageTests(unittest.TestCase):
 class PreviewPageUiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        ui.Release125UiTests.setUpClass()
-
-    @classmethod
-    def tearDownClass(cls):
-        ui.Release125UiTests.tearDownClass()
+        import sys
+        from playwright.sync_api import sync_playwright
+        runtime = sync_playwright().start()
+        cls.addClassCleanup(runtime.stop)
+        cls.browser = runtime.chromium.launch(channel='msedge' if sys.platform == 'win32' else None)
+        cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
-        case = ui.Release125UiTests()
-        self.addCleanup(case.doCleanups)
-        new_context = case.browser.new_context
-        with patch.object(case.browser, 'new_context', lambda **kw: new_context(timezone_id='America/New_York', **kw)):
-            self.page, self.errors = case.app(viewport={'width':960, 'height':640})
+        from urllib.parse import urlsplit
+        ui = Path(__file__).resolve().parents[1]/'ui-qce'
+        self.page = self.browser.new_page(viewport={'width':960, 'height':640},
+                                          timezone_id='America/New_York', reduced_motion='reduce')
+        self.addCleanup(self.page.close)
+        self.errors = []
+        self.page.on('pageerror', lambda error: self.errors.append(str(error)))
+
+        def serve(route):
+            path = (ui/urlsplit(route.request.url).path.lstrip('/')).resolve()
+            if path.is_relative_to(ui) and path.is_file():
+                return route.fulfill(path=path)
+            route.abort()
+
+        self.page.route('**/*', serve)
+        self.page.add_init_script("""
+          Object.defineProperty(navigator, 'platform', {value:'MacIntel'});
+          window.__payloads=[];
+          const online={configured:false,initial_check_done:true,revision:0,announcements:[],download:{status:'idle'}};
+          const state={theme:'light',accent:'violet',appearance:{},accents:[],tasks:[],online,
+            session_sort:{field:'lastActivity',order:'desc'},library:{name:'Synthetic',profile:{},live:false,demo:false}};
+          const sessions=[{username:'friend',display:'普通好友',category:'friend',last_time:1800000000,avatar_url:'',summary:''}];
+          const replies={state,sessions,tutorial_status:{seen:true},online_status:online,online_check:online,
+            archive_preferences:{zip:false,encrypt:false,has_password:false},storage_info:{bytes:0,roots:[]}};
+          window.pywebview={api:{invoke:async(action,payload)=>{
+            if(action==='export')window.__payloads.push(payload);
+            return {result:structuredClone(replies[action] || {ok:true})};
+          }}};
+        """)
+        self.page.goto('https://moect.test/index.html')
+        self.page.wait_for_function('window.__ready && window.__wce.sessions.length === 1')
         self.page.evaluate("""() => {
           const invoke = window.pywebview.api.invoke;
           window.__total = 300;

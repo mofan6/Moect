@@ -20,13 +20,14 @@ import os
 import re
 import sqlite3
 import threading
-from functools import cached_property
+from functools import cached_property, lru_cache
 from pathlib import Path
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from decimal import Decimal,InvalidOperation
 from . import WECHAT_TIME_ZONE
 from .game_emojis import describe_game
+from .message_schema import message_rows, message_table, name_map, optional_rows, session_rows, table_name, voice_rows
 
 try:
     import zstandard as zstd
@@ -105,7 +106,7 @@ def normalize_local_type(t) -> int:
     """4.x 的 local_type 可能是 (subtype << 32) | base_type 的复合值。"""
     try:
         t = int(t)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     if t <= 0xFFFF:
         return t
@@ -356,13 +357,22 @@ def database_files(root):
         # Older selections can point to a parent folder around one snapshot.
         candidates = base.rglob('session.db')
         session = next(candidates, None)
+        if (base/'message').is_dir() and session:
+            raise ValueError('此目录包含多份备份，请选择其中一份。')
         if next(candidates, None) is not None:
             raise ValueError('此目录包含多份备份，请选择其中一份。')
         if session:
             base = session.parent.parent if session.parent.name == 'session' else session.parent
     for current, dirs, files in os.walk(base):
         folder = Path(current)
-        if folder != base and (
+        if folder == base:
+            # A flat or structured root already owns its shard tree. A nested
+            # backup may itself lack session.db, even when both use the same IDs.
+            has_message_tree = 'message' in dirs or any(map(message_db_name, files))
+            if not session:
+                dirs[:] = [name for name in dirs if name in {'message', 'contact', 'session', 'head_image', 'hardlink', 'sns', 'favorite', 'emoticon'}]
+        elif (
+            (has_message_tree and 'message' in dirs) or
             ('session' in dirs and (folder/'session'/'session.db').is_file()) or
             ('session.db' in files and session and folder != session.parent)
         ):
@@ -392,7 +402,7 @@ class Wx4Data:
     """解密后数据的统一访问入口。"""
 
     def __init__(self, decrypted_dir: str, wxid: str = "", progress=None,
-                 account_dir: str | None = None, *, identity_from=None):
+                 account_dir: str | None = None, *, identity_from=None, shard_errors=None, excluded_shards=()):
         self.root = decrypted_dir
         self.wxid = wxid
         self.progress = progress or (lambda m: None)
@@ -402,6 +412,8 @@ class Wx4Data:
         self._conns: dict[str, sqlite3.Connection | None] = {}
         self._db_locations: dict[str, str] = {}
         self._tables: dict[int, set] = {}
+        # Cache projections only for this open snapshot. Workers never share connections.
+        self.message_rows = lru_cache(maxsize=128)(message_rows)
         self._names_by_db: dict[str, _SenderNames] = {}
         self._names_lock = threading.Lock()
         self.contacts: dict[str, dict] = {}
@@ -411,7 +423,8 @@ class Wx4Data:
         self.msg_dbs: list[sqlite3.Connection] = []
         self.media_dbs: list[sqlite3.Connection] = []
         try:
-            self._scan_dbs()
+            self._scan_dbs(shard_errors, excluded_shards)
+            self._partial_snapshot = bool(excluded_shards or shard_errors)
             if identity_from is None or identity_from.root != self.root:
                 self._load_contacts()
                 self._load_rooms()
@@ -430,26 +443,47 @@ class Wx4Data:
             raise
 
     # -- 库发现与连接 ------------------------------------------------------
-    def _scan_dbs(self):
+    def _scan_dbs(self, shard_errors, excluded_shards):
         msg_found: list[tuple[str, sqlite3.Connection]] = []
         media_found: list[tuple[str, sqlite3.Connection]] = []
         for rel in self._iter_db_rel():
             name = os.path.basename(rel)
             shard = message_db_name(name)
+            if (shard or name == 'session.db') and (rel in excluded_shards or (shard_errors and rel in shard_errors)):
+                continue
             base = shard or re.sub(r"\s*\([^)]*\)\.db$", ".db", name)
             self._db_locations.setdefault(base, rel)
             con = self._open(rel)
             if shard:
                 tables = self.tables_of(con)
-                if 'Name2Id' not in tables and not any(table.startswith('Msg_') for table in tables):
-                    if shard.startswith('biz_message_') and tables == {'TimeStamp', 'wcdb_builtin_compression_record'}:
+                if shard.startswith('biz_message_') and tables == {'TimeStamp', 'wcdb_builtin_compression_record'}:
+                    continue
+                physical = {t for t in tables if re.fullmatch(r'(?:Biz)?Msg_[0-9a-f]{32}', t)}
+                conflicts = {t for t in physical if t.startswith('BizMsg_') and t[3:] in physical}
+                bad = conflicts | {t[3:] for t in conflicts}
+                # Validate layouts at admission, not on every page. A malformed
+                # table must not take another conversation in this shard with it.
+                if shard_errors is not None:
+                    for table in physical - bad:
+                        try:
+                            self.message_rows(con, table)
+                            # A readable catalog can still point to a damaged data page.
+                            con.execute(f'SELECT 1 FROM "{table}" NOT INDEXED LIMIT 1').fetchone()
+                        except (sqlite3.Error, ValueError):
+                            bad.add(table)
+                if bad or (not physical and not any(re.fullmatch(r'Name2Id(?:_\d+)?', t, re.I) for t in tables)):
+                    if shard_errors is None:
+                        raise ValueError(f'消息库 {rel} 无法读取或格式不完整，请检查备份或重新生成快照。')
+                    shard_errors[rel] = 'unreadable' if con is None else 'schema'
+                    tables.difference_update(bad)
+                    if not physical - bad:
                         continue
-                    raise ValueError(f'消息库 {rel} 无法读取或格式不完整，请检查备份或重新生成快照。')
                 msg_found.append((rel, con))
             elif con is not None and re.fullmatch(r"media_\d*\.db", base):
                 media_found.append((rel, con))
         msg_found.sort(key=lambda x: x[0])
         media_found.sort(key=lambda x: x[0])
+        self.message_files = [rel for rel, _ in msg_found]
         self.msg_dbs = [c for _rel, c in msg_found]
         self.media_dbs = [c for _rel, c in media_found]
         self.progress("装载 %d 个消息库、%d 个语音库" % (len(self.msg_dbs), len(self.media_dbs)))
@@ -465,7 +499,7 @@ class Wx4Data:
                 con.text_factory = sqlite_text
                 con.row_factory = sqlite3.Row
                 self._tables[id(con)] = {
-                    r[0] for r in con.execute(
+                    table_name(r[0]) for r in con.execute(
                         "select name from sqlite_master where type='table'")}
             except sqlite3.Error:
                 if con is not None:
@@ -495,9 +529,11 @@ class Wx4Data:
         self._conns.clear()
         self._db_locations.clear()
         self._tables.clear()
+        self.message_rows.cache_clear()
         self._names_by_db = {}
         self.msg_dbs.clear()
         self.media_dbs.clear()
+        self.__dict__.pop('_voice_sources', None)
 
     # -- 联系人 ------------------------------------------------------------
     def _contact_con(self):
@@ -512,26 +548,20 @@ class Wx4Data:
         for table in ("contact", "stranger"):
             if table not in self.tables_of(con):
                 continue
-            try:
-                # Optional columns differ between 4.x releases. A missing
-                # description/avatar column must not discard every contact.
-                rows = con.execute('select * from "%s"' % table)
-            except sqlite3.Error:
-                continue
-            for r in rows:
-                d = dict(r)
+            for r in optional_rows(con, 'SELECT * FROM "' + table + '"'):
+                d = {k.lower():v for k,v in dict(r).items()}
                 for field in ('username','user_name','remark','nick_name','alias',
                               'big_head_url','small_head_url','description'):
                     if field in d and isinstance(d[field],bytes):
                         try:d[field]=d[field].decode('utf-8')
                         except UnicodeDecodeError:d[field]=''
-                d["_table"] = table
+                username = d.get('username') or d.get('user_name')
+                if not isinstance(username,str) or not username:
+                    continue
+                d.update(username=username, _table=table)
+                self.contacts.setdefault(username, d)
                 if d.get("id") is not None:
                     self.contacts.setdefault("#id:%s" % d["id"], d)
-                username = d.get('username') or d.get('user_name') or ''
-                if username:
-                    d['username'] = username
-                    self.contacts.setdefault(username, d)
         if self.wxid:
             # Older builds persisted the account-directory suffix as the wxid.
             if self.wxid not in self.contacts:
@@ -545,27 +575,24 @@ class Wx4Data:
         con = self._contact_con()
         if con is None:
             return
-        try:
-            room_ids = {}
-            for row in con.execute('SELECT * FROM chat_room'):
-                room = dict(row)
-                username = room.get('username') or room.get('user_name')
-                if isinstance(username, str) and username.endswith('@chatroom'):
-                    self.rooms[username] = room
-                    if room.get('id') is not None:room_ids[room['id']] = username
-            rows = con.execute("SELECT DISTINCT room_id,member_id FROM chatroom_member WHERE member_id IS NOT NULL")
-            for r in rows:
-                room = room_ids.get(r["room_id"])
-                if not room:
-                    continue
-                # A group member need not have a contact card in this snapshot.
-                info = self.rooms[room]
-                info['_member_count'] = info.get('_member_count', 0) + 1
-                m = self.contacts.get("#id:%s" % r["member_id"])
-                if m:
-                    self.room_members.setdefault(room, []).append(m["username"])
-        except sqlite3.Error:
-            return
+        room_ids = {}
+        for row in optional_rows(con, 'SELECT * FROM chat_room'):
+            room = dict(row)
+            username = room.get('username') or room.get('user_name')
+            if isinstance(username, str) and username.endswith('@chatroom'):
+                self.rooms[username] = room
+                if room.get('id') is not None:room_ids[room['id']] = username
+        rows = optional_rows(con, "SELECT DISTINCT room_id,member_id FROM chatroom_member WHERE member_id IS NOT NULL")
+        for r in rows:
+            room = room_ids.get(r["room_id"])
+            if not room:
+                continue
+            # A group member need not have a contact card in this snapshot.
+            info = self.rooms[room]
+            info['_member_count'] = info.get('_member_count', 0) + 1
+            m = self.contacts.get("#id:%s" % r["member_id"])
+            if m:
+                self.room_members.setdefault(room, []).append(m["username"])
         self.progress("装载 %d 个群的成员列表" % len(self.room_members))
 
     # -- 名字 --------------------------------------------------------------
@@ -600,7 +627,7 @@ class Wx4Data:
         contact = self.contacts.get(username) or {}
         try:
             verified = int(contact.get('verify_flag') or contact.get('verifyflag') or 0)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             verified = 0
         if username.startswith('gh_') or verified & 8:
             return 'official'
@@ -611,31 +638,33 @@ class Wx4Data:
     def sessions(self) -> list[dict]:
         rel = self._db_rel("session")
         con = self._open(rel) if rel else None
-        out = []
-        rows = []
+        latest = {}
+        rows = ()
         if con is not None and "SessionTable" in self.tables_of(con):
-            rows = con.execute("select * from SessionTable")
+            rows = con.execute(f"SELECT * FROM {session_rows(con)}")
         for r in rows:
             d = dict(r)
             username = d.get("username") or ""
-            if not username:
+            if not isinstance(username,str) or not username:
                 continue
             last_time = _timestamp(d.get("last_timestamp"))
-            out.append({
+            sort_time = _timestamp(d.get("sort_timestamp")) or last_time
+            old = latest.get(username)
+            if old and (sort_time,last_time) <= (old["sort_time"],old["last_time"]):
+                continue
+            latest[username] = {
                 "username": username,
                 "display": self.session_display(username),
                 "avatar_url": self.avatar_of(username),
-                "unread": d.get("unread_count") or 0,
+                "unread": _timestamp(d.get("unread_count")),
                 "summary": to_text(d.get("summary"))[:120],
                 "last_time": last_time,
-                "sort_time": _timestamp(d.get("sort_timestamp")) or last_time,
+                "sort_time": sort_time,
                 "is_group": username.endswith("@chatroom"),
-                "last_sender": d.get("last_msg_sender") or "",
-                "last_type": d.get("last_msg_type") or 0,
-            })
-        out.extend(self._retained_sessions({row['username'] for row in out}))
-        out.sort(key=lambda x: x["sort_time"], reverse=True)
-        return out
+                "last_sender": to_text(d.get("last_msg_sender")),
+                "last_type": _timestamp(d.get("last_msg_type")),
+            }
+        return sorted([*latest.values(), *self._retained_sessions(latest)], key=lambda x: x["sort_time"], reverse=True)
 
     def _retained_sessions(self, existing):
         """Discover retained message tables independently of the current friend list."""
@@ -647,8 +676,8 @@ class Wx4Data:
             names = self._name2id(con)
             candidates.update(name for name in names.values() if isinstance(name, str) and name)
             for table in self.tables_of(con):
-                if re.fullmatch(r'Msg_[0-9a-f]{32}', table):
-                    shards.setdefault(table, []).append((con, names))
+                if re.fullmatch(r'(?:Biz)?Msg_[0-9a-f]{32}', table):
+                    shards.setdefault(table.removeprefix('Biz'), []).append((con, names, table))
         identities = {self.msg_table_for(name): name for name in candidates}
         result = []
         for table, databases in sorted(shards.items()):
@@ -658,15 +687,12 @@ class Wx4Data:
             latest = None
             timestamp = 0
             sender = ''
-            for con, names in databases:
-                cols = {row[1] for row in con.execute('PRAGMA table_info("' + table + '")')}
-                if not {'create_time', 'message_content'} <= cols:
+            for con, names, physical in databases:
+                try:
+                    query = 'SELECT * FROM ' + self.message_rows(con, physical)
+                except ValueError:
                     continue
-                fields = ('create_time', 'local_type', 'message_content', 'compress_content', 'real_sender_id')
-                select = ','.join('"' + field + '"' if field in cols else 'NULL AS "' + field + '"' for field in fields)
-                order = 'create_time DESC' + (', local_id DESC' if 'local_id' in cols else '')
-                query = f'SELECT {select} FROM "{table}"'
-                tail = ' ORDER BY ' + order + ' LIMIT 1'
+                tail = ' ORDER BY create_time DESC, local_id DESC LIMIT 1'
                 row = con.execute(query + tail).fetchone()
                 if row is None:
                     continue
@@ -704,7 +730,9 @@ class Wx4Data:
             with self._names_lock:
                 if rel not in self._names_by_db:
                     try:
-                        self._names_by_db[rel] = _SenderNames(con.execute("SELECT rowid,user_name FROM Name2Id"))
+                        source = name_map(con, self.tables_of(con))
+                        rows = con.execute(f'SELECT id,username FROM {source}') if source else ()
+                        self._names_by_db[rel] = _SenderNames((i,v) for i,v in rows if isinstance(v,str) and v)
                     except sqlite3.Error:
                         return {}
         return self._names_by_db[rel]
@@ -712,7 +740,9 @@ class Wx4Data:
     def has_messages(self, username: str) -> bool:
         t = self.msg_table_for(username)
         for con in self.msg_dbs:
-            if t in self.tables_of(con):
+            if physical := message_table(self.tables_of(con), t):
+                if self._partial_snapshot and con.execute(f'SELECT 1 FROM "{physical}" LIMIT 1').fetchone() is None:
+                    continue
                 return True
         return False
 
@@ -723,16 +753,11 @@ class Wx4Data:
         table = self.msg_table_for(username)
         out = []
         for shard, con in enumerate(self.msg_dbs):
-            if table not in self.tables_of(con):
+            physical = message_table(self.tables_of(con), table)
+            if not physical:
                 continue
             id2name = self._name2id(con)
-            try:
-                rows = con.execute(
-                    "select local_id,server_id,local_type,sort_seq,real_sender_id,"
-                    "create_time,message_content,compress_content,packed_info_data "
-                    'from "%s" order by sort_seq asc, local_id asc' % table).fetchall()
-            except sqlite3.Error:
-                continue
+            rows = con.execute(f'SELECT * FROM {self.message_rows(con, physical)} ORDER BY sort_seq, local_id')
             for r in rows:
                 ct = _timestamp(r["create_time"])
                 if start and ct < start:
@@ -748,17 +773,15 @@ class Wx4Data:
             out = out[-limit:] if ascending else out[:limit]
         return out
 
-    def _build_msg(self, r, id2name, session, shard, *, for_export=False) -> dict:
+    def message_fields(self, r, id2name, session, shard, *, for_export=True) -> dict:
+        """Parse identities and media references without resolving display names or avatars."""
         raw_type = r["local_type"]
         mtype = normalize_local_type(raw_type)
+        if isinstance(raw_type,bytes) or (isinstance(raw_type,float) and not math.isfinite(raw_type)):
+            raw_type = mtype
         content = decode_content(r["message_content"], r["compress_content"])
         sender = id2name.get(r["real_sender_id"], "")
         timestamp = _timestamp(r['create_time'])
-        try:
-            time_str = (datetime.fromtimestamp(timestamp, WECHAT_TIME_ZONE).strftime('%Y-%m-%d %H:%M:%S')
-                        if timestamp else '')
-        except (ValueError, OverflowError, OSError, TypeError):
-            time_str = ''
         # A group wire body begins with the sender's actual username, which
         # may be a legacy custom ID rather than wxid_*. Strip only a verified
         # identity; ordinary/private text such as "Note:\n..." must survive.
@@ -785,10 +808,7 @@ class Wx4Data:
             "raw_type": raw_type,
             "type_name": TYPE_NAMES.get(mtype, "其他(%s)" % mtype),
             "create_time": timestamp,
-            "time_str": time_str,
             "sender_wxid": sender,
-            "sender": self.name_of(sender) if sender else ("系统" if mtype in (10000, 10002) else "未知发送者"),
-            "avatar_url": self.avatar_of(sender),
             "is_sender": bool(sender) and sender == self.wxid,
             "content": content,
             "session": session,
@@ -803,6 +823,19 @@ class Wx4Data:
         # Keep source references internal. Binary protobuf fields often contain
         # ASCII hashes/relative filenames which are lost by hex-only matching.
         msg['_resource_source'] = content + '\n' + reference_text(r['packed_info_data'])
+        return msg
+
+    def _build_msg(self, r, id2name, session, shard, *, for_export=False) -> dict:
+        msg = self.message_fields(r, id2name, session, shard, for_export=for_export)
+        timestamp, sender = msg["create_time"], msg["sender_wxid"]
+        try:
+            time_str = (datetime.fromtimestamp(timestamp, WECHAT_TIME_ZONE).strftime('%Y-%m-%d %H:%M:%S')
+                        if timestamp else '')
+        except (ValueError, OverflowError, OSError, TypeError):
+            time_str = ''
+        msg["time_str"] = time_str
+        msg["sender"] = self.name_of(sender) if sender else ("系统" if msg["type"] in (10000, 10002) else "未知发送者")
+        msg["avatar_url"] = self.avatar_of(sender)
         return msg
 
     # -- 按类型生成可读文本 ------------------------------------------------
@@ -823,7 +856,7 @@ class Wx4Data:
             sec = _txt(root, "voicelength")
             out["extra"]["voice_length"] = sec
             dur = ""
-            if sec.isdigit():
+            if len(sec)<=16 and sec.isascii() and sec.isdigit():
                 dur = "%d\"" % (int(sec) // 1000)
             out["text"] = "[语音%s]" % dur
         elif mtype in (47, 11000):
@@ -1082,22 +1115,34 @@ class Wx4Data:
         return rtext
 
     # -- 语音 --------------------------------------------------------------
+    @cached_property
+    def _voice_sources(self):
+        sources = []
+        for con in self.media_dbs:
+            tables = self.tables_of(con)
+            if 'VoiceInfo' not in tables:continue
+            try:
+                sources.append((con, voice_rows(con), name_map(con, tables, chat=True)))
+            except (sqlite3.Error, ValueError):
+                continue
+        return sources
+
     def voice_blobs(self, session: str, server_id: int):
         """Yield bounded, account-local candidates; keep exact chat/id binding."""
-        if not re.fullmatch(r'-?\d+',str(server_id)):
+        if not re.fullmatch(r'-?[0-9]{1,20}',str(server_id)):
             return
         number=int(server_id)
         if not number or not -(1<<63) <= number < (1<<64):return
         query_id=number-(1<<64) if number >= (1<<63) else number
-        mapped = False
+        mapped = set()
         seen = set()
-        for con in self.media_dbs:
-            if 'VoiceInfo' not in self.tables_of(con):continue
+        for con,source,names in self._voice_sources:
+            if not names:continue
             try:
-                row = con.execute('SELECT rowid FROM Name2Id WHERE user_name=?', (session,)).fetchone()
+                row = con.execute(f'SELECT id FROM {names} WHERE username=?', (session,)).fetchone()
                 if not row:continue
-                mapped = True
-                rows = con.execute('SELECT voice_data FROM VoiceInfo WHERE chat_name_id=? AND svr_id=? '
+                mapped.add(con)
+                rows = con.execute(f'SELECT voice_data FROM {source} WHERE chat_name_id=? AND svr_id=? '
                                    'AND length(voice_data) BETWEEN 1 AND 16777216 ORDER BY create_time DESC LIMIT 8',
                                    (row[0], query_id))
                 for row in rows:
@@ -1111,15 +1156,21 @@ class Wx4Data:
                 continue
         # Deleted contacts may lose Name2Id. Accept their exact positive server
         # ID only if every matching same-account blob agrees, never by timestamp.
-        if not mapped and number>0:
+        if not seen and number>0:
             found = None
-            for con in self.media_dbs:
-                if 'VoiceInfo' not in self.tables_of(con):continue
+            for con,source,names in self._voice_sources:
                 try:
-                    rows = con.execute('SELECT DISTINCT voice_data FROM VoiceInfo WHERE svr_id=? '
-                                       'AND length(voice_data)>0 LIMIT 2', (query_id,))
+                    owner = f'(SELECT username FROM {names} WHERE id=chat_name_id)' if names else 'NULL'
+                    # If the chat has a map, only an unassigned row may fill the gap.
+                    # Leave conflicting owners in the result so they veto the fallback.
+                    if con in mapped:
+                        owner = 'chat_name_id IS NOT NULL'
+                    rows = con.execute(f'SELECT DISTINCT CASE WHEN length(voice_data)<=16777216 THEN voice_data END, '
+                                       f'{owner} FROM {source} WHERE svr_id=? AND length(voice_data)>0 LIMIT 2',
+                                       (query_id,))
                     for row in rows:
-                        if not isinstance(row[0], (bytes, bytearray, memoryview)) or len(row[0]) > 16*1024*1024:return
+                        # An orphan is eligible only if no surviving map names a different chat.
+                        if row[1] or not isinstance(row[0], (bytes, bytearray, memoryview)):return
                         blob = bytes(row[0])
                         if found is not None and found != blob:return
                         found = blob

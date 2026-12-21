@@ -104,6 +104,12 @@ export const DialogContent = React.forwardRef<
           className
         )}
         onEscapeKeyDown={(event) => {
+          // Radix can move focus into the child before handing it the Escape listener.
+          if (workspace && event.target instanceof HTMLButtonElement && event.target.hasAttribute("data-nested-close")) {
+            event.preventDefault()
+            event.target.click()
+            return
+          }
           // Native dialogs inside this modal handle Escape in their own top layer.
           if (event.composedPath().some(target => target instanceof HTMLDialogElement && target.open)) event.preventDefault()
           onEscapeKeyDown?.(event)

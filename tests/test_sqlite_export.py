@@ -18,7 +18,6 @@ from core.service import Service
 from core.exporting import export_session, readable_text
 from core.archive_packaging import folder_sizes
 from core.sqlite_export import arrange_sqlite_media, merge_sqlite_exports, message_table, write_sqlite_session
-from edge_app import Api
 from tests.test_core import SESSION, USER
 from tests.test_resources import ASSETS, PNG, media_fixture
 from wx4 import WECHAT_TIME_ZONE
@@ -319,6 +318,8 @@ class SqliteExportTests(unittest.TestCase):
         reopened = Service(ASSETS, self.service.root)
         self.addCleanup(reopened.shutdown)
         history = {task['id']: task for task in reopened.state()['tasks']}
+        with patch('sys.platform', 'darwin'):
+            from edge_app import Api
         api = Api(reopened)
         for job_id, path in items:
             task = history[job_id]
@@ -327,9 +328,9 @@ class SqliteExportTests(unittest.TestCase):
             self.assertTrue(task['has_session_progress'])
             self.assertEqual(task['resource_summary']['missing'], 1)
             self.assertIn('audio', task['size_info']['resources'])
-            with patch('edge_app.reveal_file') as reveal, patch('edge_app.os.startfile') as open_file:
+            with patch('edge_app.open_item') as reveal, patch('edge_app.launch_item') as open_file:
                 self.assertEqual(api.invoke('open_task_folder', {'id':job_id}), {'result':{'ok':True}})
-                reveal.assert_called_once_with(path)
+                reveal.assert_called_once_with(path, reveal=True)
                 self.assertEqual(api.invoke('open_export', {'id':job_id}), {'result':{'ok':True}})
                 open_file.assert_called_once_with(str(path.parent if path.suffix=='.db' else path))
         result = reopened.delete_tasks({'category':'sessions', 'ids':[job_id for job_id, _ in items]})

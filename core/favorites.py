@@ -26,6 +26,7 @@ from .inline_faces import ArchiveFaces
 from .streaming import json_line, write_archive_data
 from .game_emojis import game_image
 from wx4.game_emojis import from_hash
+from wx4.message_schema import voice_rows
 from wx4.media import SIG_V1, SIG_V2, decode_dat, image_prefix
 from wx4.reader import ZSTD_MAGIC, decompress_zstd
 
@@ -403,8 +404,7 @@ class FavoriteResources:
             except (OSError,ValueError):continue
             if con is None:continue
             try:
-                if 'VoiceInfo' not in tables(con):continue
-                for blob, in con.execute('SELECT voice_data FROM VoiceInfo WHERE svr_id=? AND length(voice_data) BETWEEN 1 AND 16777216 ORDER BY create_time DESC LIMIT 8',(server,)):
+                for blob, in con.execute(f'SELECT voice_data FROM {voice_rows(con)} WHERE svr_id=? AND length(voice_data) BETWEEN 1 AND 16777216 ORDER BY create_time DESC LIMIT 8',(server,)):
                     self.store.cancel()
                     if not isinstance(blob,bytes):continue
                     digest=hashlib.sha256(blob).hexdigest()
@@ -413,7 +413,7 @@ class FavoriteResources:
                     yield blob,digest
                     checked+=1
                     if checked>=8:return
-            except sqlite3.Error:continue
+            except (sqlite3.Error,ValueError):continue
             finally:con.close()
 
 
@@ -516,8 +516,16 @@ def export_favorites(archive,library,payload,folder,assets,progress,cancel,statu
             filename=item['id']+'_'+safe_name(item['title'])[:65]+'.md'
             (md/filename).write_text(markdown(cleaned),encoding='utf-8')
             cleaned['markdown']='Markdown/'+filename;data['items'].append(cleaned)
-            store.report.write(json_line({'id':item['id'],'article':item.get('article_notice',''),
-                'missing':sum(bool(b.get('notice')) for b in item['blocks'])}))
+            report=dict(id=item['id'],create_time=item['create_time'],article=item.get('article_notice',''),
+                        missing=0,unsupported=0,thumbnail_only=0)
+            for block in attachments(item['blocks']):
+                resources=block['resources']
+                roles={r.get('role','main') for r in resources if r.get('status')=='available'}
+                if 'main' in roles:continue
+                reason='unsupported' if any(r.get('status')=='unsupported' for r in resources) else 'missing'
+                report[reason]+=1
+                if 'thumbnail' in roles:report['thumbnail_only']+=1
+            store.report.write(json_line(report))
             progress(count,total)
         data['resource_summary']=dict(store.stats)
     cancel()

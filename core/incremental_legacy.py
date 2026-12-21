@@ -1,5 +1,4 @@
 """Build a checkpoint from a verified prefix of an older Moect HTML export."""
-import json
 import re
 from contextlib import closing
 
@@ -8,7 +7,8 @@ from .export_options import is_system_message
 from .exporting import file_references
 from .incremental_source import CHANGED, SourceCheck
 
-INVALID = '旧归档的消息分片不完整或格式无效，请使用原始 HTML 归档。'
+from .incremental_media import INVALID, read_chunk
+
 UNCONFIRMED = '旧归档中没有足以确认账号归属的消息，请用当前版本重新导出该会话。'
 IDENTITY = ('session', 'shard', 'local_id', 'server_id', 'create_time', 'sender_wxid', 'type', 'raw_type', 'kind')
 
@@ -18,18 +18,7 @@ def _saved(path, manifest, cancel):
     total = 0
     for chunk in manifest['chunks']:
         cancel()
-        file = path.parent/chunk['file']
-        try:
-            if file.stat().st_size > 64 * 1024**2:
-                raise ValueError(INVALID)
-            text = file.read_text(encoding='utf-8-sig').strip()
-            if not text.startswith('window.__wxChunk=[') or not text.endswith('];'):
-                raise ValueError(INVALID)
-            rows = json.loads(text[len('window.__wxChunk='):-1])
-        except (OSError, ValueError, RecursionError):
-            raise ValueError(INVALID) from None
-        if not 0 < len(rows) == chunk['count'] <= 500 or not all(isinstance(r, dict) for r in rows):
-            raise ValueError(INVALID)
+        rows = read_chunk(path, chunk)
         total += len(rows)
         yield from rows
     if not total or total != manifest['count']:

@@ -59,12 +59,12 @@ export function McpTutorial({open,onOpenChange}:{open:boolean;onOpenChange:(open
           <div className="mx-auto max-w-[780px]">
             <div className="tutorial-hero">
               <Dialog.Title ref={title} tabIndex={-1}>{titleText}</Dialog.Title>
-              <Dialog.Description>让你的 AI 助手读取 Moect 的本地聊天快照，直接查询和总结聊天内容。</Dialog.Description>
+              <Dialog.Description>让 AI 助手从本地聊天快照中跨会话搜索、核对原话和统计消息量。</Dialog.Description>
             </div>
             <ol className="list-decimal space-y-4 pl-6 text-[13px] leading-relaxed marker:font-semibold marker:text-primary">
               <li>
                 <h3 className="mb-1 text-sm font-semibold">在 Moect 准备聊天记录</h3>
-                <p className="text-muted-foreground">{isMac?'在 Moect 打开备份，确认会话列表已经出现。切换备份后，MCP 会读取当前选中的账号。':'连接微信并等整理完成，或打开已有备份。想读取更新的消息时，回到 Moect 点「重新连接并整理」。'}</p>
+                <p className="text-muted-foreground">在 Moect 打开完整备份。用 <code>history_status</code> 查看当前快照。备份文件更新后，让 AI 调用 <code>refresh_history</code> 重新读取，不会从手机或微信同步。</p>
               </li>
               <li>
                 <h3 className="mb-1 text-sm font-semibold">在 AI 客户端添加 MCP</h3>
@@ -72,13 +72,17 @@ export function McpTutorial({open,onOpenChange}:{open:boolean;onOpenChange:(open
                 <McpConfigExample/>
               </li>
               <li>
-                <h3 className="mb-1 text-sm font-semibold">让 AI 试着读一段聊天</h3>
-                <p className="text-muted-foreground">确认客户端已启用 <code>list_conversations</code> 和 <code>read_messages</code>，然后试着问「帮我从项目群找出最近一周确定的事项和待办」。</p>
+                <h3 className="mb-1 text-sm font-semibold">让 AI 查找和分析聊天记录</h3>
+                <p className="text-muted-foreground">用 <code>list_conversations</code> 找会话，<code>read_messages</code> 读消息。跨会话搜索用 <code>search_history</code>，统计用 <code>analyze_history</code>。试着问「上周哪些好友提到过报价？各列两条原话」。</p>
+              </li>
+              <li>
+                <h3 className="mb-1 text-sm font-semibold">加快重复查询</h3>
+                <p className="text-muted-foreground">搜索和统计会自动缓存近期结果。记录很多时，可让 AI 用 <code>sync_index</code> 建立索引，之后会随快照更新。用 <code>index_status</code> 查看占用。索引和缓存可能包含聊天片段，在设置里点击「清理过期快照与缓存」可一并删除，清理后按需重新建索引。</p>
               </li>
             </ol>
             <aside className="mt-5 rounded-xl border bg-card px-4 py-3 text-xs leading-relaxed text-muted-foreground">
               <h3 className="mb-1 text-sm font-semibold text-foreground">控制 AI 能读到的内容</h3>
-              <p>MCP 只读。只开放指定会话时，在 <code>args</code> 中为每个会话添加一组 <code>"--session", "会话 ID"</code>。如果使用的是在线模型，客户端可能会把读到的聊天文本发给模型服务。</p>
+              <p>MCP 不修改聊天记录，默认可查全部会话，包括已隐藏的会话。要限制范围，在 <code>args</code> 中为每个允许的会话添加一组 <code>"--session", "会话 ID"</code>。如果使用的是在线模型，客户端可能会把读到的聊天文本发给模型服务。</p>
             </aside>
           </div>
         </main>

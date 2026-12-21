@@ -6,10 +6,11 @@ import {call} from './native'
 
 type Backup = {id: string; name: string; wxid: string}
 type Choice = {backups: Backup[]; finder: boolean}
+type PartialBackup = {detail: string; token: string}
 type Props = {
   hasLibrary: boolean
   onCloseLibrary: () => void
-  onOpen: (id: string, wxid: string) => Promise<void>
+  onOpen: (id: string, wxid: string, confirm?: string) => Promise<PartialBackup | void>
   busy: boolean
 }
 
@@ -19,9 +20,11 @@ export function MacBackupDialog({hasLibrary, onCloseLibrary, onOpen, busy}: Prop
   const [wxid, setWxid] = useState('')
   const [picking, setPicking] = useState(false)
   const [error, setError] = useState('')
+  const [partial, setPartial] = useState<PartialBackup>()
 
   async function choose() {
     setPicking(true)
+    setPartial(undefined)
     setError('')
     try {
       const result = await call('choose_archive')
@@ -42,8 +45,9 @@ export function MacBackupDialog({hasLibrary, onCloseLibrary, onOpen, busy}: Prop
     if (!account) return
     setError('')
     try {
-      await onOpen(account.id, wxid)
+      setPartial(await onOpen(account.id, wxid, partial?.token) || undefined)
     } catch (reason) {
+      setPartial(undefined)
       setError((reason as Error).message)
     }
   }
@@ -63,21 +67,22 @@ export function MacBackupDialog({hasLibrary, onCloseLibrary, onOpen, busy}: Prop
     {choice && <div className="space-y-2 text-sm min-h-0 overflow-y-auto">
       {choice.backups.map(item => <label key={item.id} className="flex items-center gap-2 py-1">
         <input type="radio" name="backup" checked={item.id === account?.id} disabled={busy || picking}
-          onChange={() => setAccount(item)} className="accent-primary"/>
+          onChange={() => {setPartial(undefined); setAccount(item)}} className="accent-primary"/>
         <span className="truncate">{item.name}</span>
       </label>)}
       {!choice.finder && <label className="block text-[13px]">本人 UID（选填，用于区分本人消息和朋友圈）
         <input className="settings-path w-full mt-2" placeholder="例如 wxid_…" value={wxid}
-          onChange={e => setWxid(e.target.value)} maxLength={192} disabled={busy || picking}/>
+          onChange={e => {setPartial(undefined); setWxid(e.target.value)}} maxLength={192} disabled={busy || picking}/>
       </label>}
     </div>}
+    {partial && !error && <p role="status" className="text-sm text-amber-800 dark:text-amber-200">{partial.detail}</p>}
     {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
     <div className="flex justify-end gap-2">
       {hasLibrary && <Button variant="ghost" className="rounded-full mr-auto" onClick={onCloseLibrary} disabled={busy || picking}>
         <LogOut size={15} className="mr-2"/>关闭当前备份
       </Button>}
       <Button className="rounded-full" disabled={!account || busy || picking} onClick={load}>
-        {busy ? '正在读取…' : '打开会话'}
+        {busy ? '正在读取…' : partial ? '仅打开可用部分' : '打开会话'}
       </Button>
     </div>
   </>

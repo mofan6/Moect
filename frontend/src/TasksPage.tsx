@@ -25,7 +25,9 @@ export function TasksPage({tasks,onAction,onDelete,onChanged,onIncremental}:Prop
   const pageRows=visible.slice(currentPage*100,currentPage*100+100)
   const removable=visible.filter(t=>!active(t)),chosen=removable.filter(t=>selected.has(t.id))
   const canSelect=removable.length>0
-  useEffect(()=>{const allowed=new Set(tasks.filter(t=>!active(t)).map(t=>t.id));setSelected(previous=>new Set([...previous].filter(id=>allowed.has(id))))},[tasks])
+  useEffect(()=>{
+    if(selected.size!==chosen.length)setSelected(new Set(chosen.map(t=>t.id)))
+  },[selected.size,chosen.length])
   useEffect(()=>{if(!canSelect)setMultiple(false)},[canSelect])
   const toggle=(id:string)=>setSelected(previous=>{const next=new Set(previous);next.has(id)?next.delete(id):next.add(id);return next})
   const askConfirmation=(event:MouseEvent<HTMLElement>,details:Confirmation)=>{

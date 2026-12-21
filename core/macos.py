@@ -6,6 +6,8 @@ import threading
 from pathlib import Path
 from uuid import uuid4
 
+from .data import desktop_backup_root
+
 from Cryptodome.Cipher import AES
 
 from .finder_backup import finder_accounts
@@ -59,19 +61,7 @@ class BackupPicker:
             if not entries:
                 raise ValueError('这份 iPhone 备份中没有找到可读取的微信聊天数据库。')
         else:
-            # Both the original db_storage and the exported copy may exist.
-            for db in (root, root/'decrypted', root/'db_storage'):
-                session = db/'session'/'session.db'
-                messages = db/'message'
-                if not session.is_file() or not messages.is_dir():
-                    continue
-                if not session.resolve().is_relative_to(root) or not messages.resolve().is_relative_to(root):
-                    continue
-                with session.open('rb') as stream:
-                    if stream.read(16) == b'SQLite format 3\x00':
-                        break
-            else:
-                raise ValueError('请选择包含 session、message 的 4.x 已解密备份，或包含 Manifest.db 的 iPhone 备份文件夹。')
+            db = desktop_backup_root(root)
             name = root.name if db != root else db.parent.name
             uid = name if re.fullmatch(r'wxid_[a-zA-Z0-9_]+', name) else ''
             entries.append((root.name, {'path': db, 'media_dir': str(root), 'wxid': uid}))
@@ -94,8 +84,10 @@ class BackupPicker:
             if uid and not re.fullmatch(r'[\w.@-]{1,192}', uid):
                 raise ValueError('请填写本人的账号 UID，或留空。')
             args['wxid'] = uid
+            args['confirm_partial'] = payload.get('confirm_partial', '')
         result = service.import_archive(**args)
-        self.choices.clear()
+        if 'partial' not in result:
+            self.choices.clear()
         return result
 
 

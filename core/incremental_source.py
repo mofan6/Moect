@@ -57,11 +57,12 @@ class SourceCheck:
             or not isinstance(previous.get('digest'), str) or not re.fullmatch('[0-9a-f]{64}', previous['digest'])
         ):
             raise ValueError('归档中的消息校验信息无效，请重新完整导出。')
-        if (direction not in ('both', 'before', 'after')
+        if (direction not in ('both', 'before', 'after', 'repair')
                 or any(t is not None and not valid_time(t) for t in (start, end))
                 or (start is not None and end is not None and start > end)):
             raise ValueError('归档时间范围或更新方向无效。')
         self.previous = previous
+        self.observe = None
         self.start, self.direction = start, direction
         self.scanned = 0
         self.is_before = False
@@ -84,7 +85,7 @@ class SourceCheck:
         full = suffix = hashlib.sha256()
         limit = self.previous['rows'] if self.previous else 0
         # Equal counts save the temporary ID index, never the history digest.
-        changed = self.previous and archive.message_count(session, {}) != limit
+        changed = self.previous and self.direction != 'repair' and archive.message_count(session, {}) != limit
         with closing(rows), (closing(sqlite3.connect('')) if changed else nullcontext()) as seen:
             if seen is not None:
                 seen.execute('CREATE TABLE seen (id TEXT PRIMARY KEY, signature BLOB, origin TEXT) WITHOUT ROWID')
@@ -102,11 +103,14 @@ class SourceCheck:
             # Read the old range once. Both directions share its ID index and digest.
             for right, item in enumerate(islice(rows, limit), 1):
                 encoded = _hash(suffix, item, cancel, right)
+                if self.observe:
+                    self.observe(item)
                 if left:
                     full.update(encoded)
                 if seen is not None:
                     _remember(seen, item, 'old')
-            if self.previous and _snapshot(right, suffix) != self.previous:
+            history = _snapshot(right, suffix)
+            if self.previous and history != self.previous:
                 raise ValueError(CHANGED)
             before = _snapshot(left+right, full)
             if left:
@@ -121,7 +125,7 @@ class SourceCheck:
                 if replay.digest() != early_digest:
                     raise ValueError(CHANGED)
             self.is_before = False
-            if self.direction != 'before':
+            if self.direction in ('after', 'both'):
                 for right, item in enumerate(rows, right+1):
                     encoded = _hash(suffix, item, cancel, right)
                     if left:
@@ -131,4 +135,4 @@ class SourceCheck:
                     if seen is None or _remember(seen, item, 'after'):
                         self.scanned += 1
                         yield item
-        self._checkpoints = dict(before=before, after=_snapshot(right, suffix), both=_snapshot(left+right, full))
+        self._checkpoints = dict(repair=history, before=before, after=_snapshot(right, suffix), both=_snapshot(left+right, full))

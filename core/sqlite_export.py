@@ -106,9 +106,10 @@ def write_sqlite_session(path, session, records, readable_text, progress, cancel
                         links = files.enter_context((path.parent/LINK_INDEX).open('w', encoding='utf-8'))
                     links.write(json_line([username, count, references]))
             visible, full = preview_large_body(body)
-            latest = message['create_time']
+            stamp = message['create_time']
+            latest = stamp or latest
             db.execute(f'INSERT INTO {table} VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-                       (count, str(message.get('server_id') or ''), count, senders.get(sender), latest,
+                       (count, str(message.get('server_id') or ''), count, senders.get(sender), stamp,
                         message_type, visible, full))
             if message.get('is_sender'):
                 db.execute('INSERT INTO SendInfo VALUES (?, ?)', (talker_id, count))

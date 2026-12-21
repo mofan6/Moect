@@ -24,6 +24,30 @@ class ConfigSafetyTests(unittest.TestCase):
         self.addCleanup(service.shutdown)
         return service
 
+    def test_one_damaged_task_row_does_not_break_session_sorting(self):
+        from core.service import session_scope
+        lib = dict(root=str(self.root/'snapshot'), wxid='synthetic')
+        scope = session_scope(lib)
+        rows = [dict(session=uid, status='completed', count=n)
+                for uid, n in [('friend',5),('bad',None),(123,3),('bad',-1)]]
+        task = dict(id='old', kind='export', status='completed', session_scope=scope, session_progress=rows)
+        self.path.write_text(json.dumps(dict(library=lib, tasks=[task])), encoding='utf-8')
+        stats = self.open().session_stats(scope)
+        self.assertEqual(list(stats), ['friend:friend'])
+        self.assertEqual(stats['friend:friend']['exportedMessageCount'], 5)
+
+    def test_noop_settings_and_empty_history_do_not_write_or_discard_preferences(self):
+        service = self.open()
+        service.settings({'theme':'dark', 'storage_limit_gb':5})
+        with patch.object(service, 'save', side_effect=OSError('disk full')) as save:
+            service.settings({'theme':'dark', 'storage_limit_gb':5})
+            self.assertEqual(service.delete_tasks({'clear':True})['deleted'], 0)
+            save.assert_not_called()
+            with self.assertRaises(OSError):
+                service.settings({'theme':'light', 'storage_limit_gb':1, 'favorites_help_hidden':True})
+        self.assertEqual((service.config['theme'],service.config['storage_limit_gb']), ('dark',5))
+        self.assertFalse(service.config['favorites_help_hidden'])
+
     def test_second_desktop_process_blocked_until_shutdown(self):
         first = self.open()
         first.settings({'theme': 'dark'})

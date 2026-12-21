@@ -15,7 +15,7 @@ const active=(s:string)=>s==='running'||s==='queued'
 const names:Record<string,string>={queued:'等待中',running:'进行中',completed:'已完成',failed:'失败',cancelled:'已取消',interrupted:'已中断',discarded:'未保存',no_match:'无匹配消息'}
 const date=(s:any)=>s?new Date(typeof s==='number'?s*1000:s.replace(' ','T')).toLocaleDateString('zh-CN'):''
 
-type SessionProgress = {name:string; status:string; scanned:number; count:number; total:number|null; detail?:string}
+type SessionProgress = {name:string; status:string; scanned:number; count:number; total:number|null; repaired?:number; repair_total?:number; detail?:string}
 type ProgressPage = {rows:SessionProgress[]; total:number; limit:number}
 
 type ResourceSummary = Partial<Record<'available'|'missing'|'encrypted'|'unsupported'|'corrupt',number>>
@@ -84,9 +84,11 @@ function BatchSessionProgress({id,status,panelId}:{id:string;status:string;panel
   {data&&<>
    <ul aria-label="各会话导出进度" className="max-h-64 divide-y divide-border/60 overflow-y-auto pr-1">
     {data.rows.map((row,index)=>{
-     const percent=['completed','discarded','no_match'].includes(row.status)?100:Math.min(99,Math.floor(row.scanned*100/Math.max(row.total??0,1)))
+     const percent=['completed','discarded','no_match'].includes(row.status)?100:Math.min(99,Math.floor((row.scanned+(row.repaired??0))*100/Math.max((row.total??0)+(row.repair_total??0),1)))
      const tone=row.status==='failed'?'text-destructive':row.status==='running'?'text-primary':'text-muted-foreground'
-     const countLabel=row.status==='completed'?'已导出 '+row.count.toLocaleString()+' 条':
+     const countLabel=row.repair_total?
+      (row.count?'新增 '+row.count.toLocaleString()+' 条 · ':'')+'补附件 '+(row.repaired??0).toLocaleString()+' / '+row.repair_total.toLocaleString():
+      row.status==='completed'?'已导出 '+row.count.toLocaleString()+' 条':
       row.total===null?'待统计':row.scanned.toLocaleString()+' / '+row.total.toLocaleString()+' 条'
      return <li key={offset+index} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 px-1 py-2.5">
       <span className="truncate font-medium text-foreground" title={row.name}>{row.name}</span>
@@ -154,11 +156,11 @@ export function TaskRow({task:t,compact=false,onAction,onDelete,onIncremental}:{
       className="flex min-w-0 items-center gap-1.5 rounded text-left text-sm font-medium text-foreground hover:text-primary focus-visible:outline-2 focus-visible:outline-primary">
       <ChevronDown aria-hidden="true" className={'size-3.5 shrink-0 text-muted-foreground transition-transform '+(expanded?'':'-rotate-90')}/>
       <span className="truncate">{t.title}</span>
-    </button>:<span className="text-sm font-medium text-foreground truncate">{t.title}</span>}{badge}{t.demo&&<Badge variant="secondary">演示</Badge>}
+    </button>:<span className="text-sm font-medium text-foreground truncate">{t.title}</span>}{badge}{t.demo&&<Badge variant="secondary">演示</Badge>}{!!t.partial_shards&&<Badge variant="secondary">部分记录</Badge>}
    </div>
    <div className={compact?'flex items-center gap-3 text-xs text-muted-foreground':'mt-0.5 flex flex-wrap items-center gap-3 text-xs text-muted-foreground/50'}>{metadata}</div>
    {active(t.status)&&<div className="mt-1.5 flex items-center gap-2"><Progress value={t.progress} className="h-1.5 rounded-full flex-1 max-w-[240px]"/><span className="text-xs font-medium text-muted-foreground/50 tabular-nums">{t.progress}%</span></div>}
-   {(!compact&&(t.kind!=='export'||t.status==='failed'||active(t.status)||t.session_total>1||t.added>0))&&<div className={'mt-1.5 text-xs '+(t.status==='failed'?'text-red-600':t.session_failed?'text-amber-700 dark:text-amber-400':'text-muted-foreground/50')}>{t.detail}</div>}
+   {(!compact&&(t.kind!=='export'||t.status==='failed'||active(t.status)||t.session_total>1||t.added>0||t.repaired>0||!!t.partial_shards))&&<div className={'mt-1.5 text-xs '+(t.status==='failed'?'text-red-600':t.session_failed?'text-amber-700 dark:text-amber-400':'text-muted-foreground/50')}>{t.detail}</div>}
   </div>
   <div className="ml-3 flex items-center gap-1.5 flex-shrink-0">
    {t.status==='completed'&&t.incremental===true&&onIncremental&&

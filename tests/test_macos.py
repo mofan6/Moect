@@ -26,7 +26,7 @@ from core.version import SOURCE_URLS
 from core.paths import app_data_root
 from core.service import Service
 from core.sqlite_export import message_table
-from mcp_server import open_snapshot
+from mcp_server import create_server, open_snapshot
 from tests.test_core import fixture, USER, SESSION
 
 ASSETS = Path(__file__).resolve().parents[1]/'ui'
@@ -224,6 +224,26 @@ class MacBackupTests(unittest.TestCase):
                 self.assertTrue(page.is_file())
                 if payload['kind'] == 'stickers':
                     self.assertTrue(list(page.parent.rglob('*.png')))
+
+    def test_mcp_queries_only_the_selected_finder_account(self):
+        add_account(self.backup, 'a'*32, 'red')
+        add_account(self.backup, 'b'*32, 'blue')
+        self.select()
+        tools = create_server(self.service.root)._tool_manager
+        status = tools.get_tool('history_status').fn()
+        self.assertTrue(status['owner_known'])
+        self.assertEqual(tools.get_tool('sync_index').fn()['total'], 8)
+        search = tools.get_tool('search_history').fn
+        self.assertFalse(search('blue')['items'])
+        hits = search('red', direction='incoming', revision=status['revision'])
+        self.assertTrue(hits['indexed'])
+        self.assertEqual({row['session_id'] for row in hits['items']}, {SESSION, 'friend'})
+        counts = tools.get_tool('analyze_history').fn(direction='outgoing')
+        self.assertEqual(counts['matched'], 2)
+        self.select(1)
+        self.assertNotEqual(tools.get_tool('history_status').fn()['revision'], status['revision'])
+        self.assertFalse(tools.get_tool('index_status').fn()['indexed'])
+        self.assertFalse(search('red')['items'])
 
     def test_finder_readonly_and_attachments(self):
         add_account(self.backup, 'a'*32, 'red')

@@ -16,6 +16,7 @@ import time
 import uuid
 import urllib.request
 import urllib.error
+from collections import Counter
 from itertools import chain
 from contextlib import ExitStack, closing
 from functools import cached_property, lru_cache, partial
@@ -23,7 +24,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from .avatars import AvatarStore,image_type
 from .finder_backup import FinderData
-from .data import message_projection
+from wx4.message_schema import message_table, name_map, optional_rows
 from .media_codec import ImageKeys,MediaCodec,media_type,encrypted_media_variants,is_flac_message
 from wx4.reader import reference_text,_xml,normalize_local_type
 from wx4.game_emojis import describe_game,from_hash
@@ -55,11 +56,46 @@ def media_url(url):
 def quoted_identifier(value):return '"'+value.replace('"','""')+'"'
 
 
-def thumbnail_candidate(path,hints):
+IMAGE_SUFFIXES = ('', '_h', '.h', '_hd', '.hd', '_c', '_t', '.t', '_thumb', '.thumb')
+IMAGE_VARIANT = re.compile(r'(?:[_.](?:h|hd|t|thumb)|_c)$')
+
+
+def image_area(path):
+    """Only break ties between equally ranked files. Read headers, never inflate pixels here."""
+    from PIL import Image
+    try:
+        with path.open('rb') as stream:
+            if not image_type(stream.read(16)):
+                return 0
+            stream.seek(0)
+            with Image.open(stream) as image:
+                return image.width * image.height
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return 0
+
+
+def thumbnail_candidate(path,hints,digest=None):
     stem=path.stem.lower()
     if path.suffix.lower()=='.thumb' or stem.endswith(('_t','.t','_thumb','.thumb')):return True
-    base=re.sub(r'(?:_h|\.h|_hd|\.hd)$','',stem)
+    base=digest or IMAGE_VARIANT.sub('',stem)
     return base in hints.get('thumbnail_hashes',[]) and base not in hints.get('main_hashes',[])
+
+
+def best_images(paths, is_thumbnail):
+    """Prefer full images. Inspect dimensions only to resolve equally ranked copies."""
+    def rank(path):
+        if is_thumbnail(path):return 4
+        if path.suffix.lower()=='.tmp':return 3
+        stem = path.stem.lower()
+        if stem.endswith(('_h','.h','_hd','.hd')):return 0
+        return 2 if stem.endswith('_c') else 1
+    ranks = {path:rank(path) for path in paths}
+    counts = Counter(ranks.values())
+    return sorted(ranks, key=lambda path:(ranks[path], -image_area(path) if counts[ranks[path]]>1 else 0))
+
+
+class AttachmentWriteError(RuntimeError):
+    """An export destination error must never be mistaken for a missing input."""
 
 
 class CachedAttachmentUnavailable(OSError):
@@ -147,10 +183,11 @@ class BatchMediaIndex:
 
 
 class ResourceStore:
-    def __init__(self,data,session,destination,cancel=lambda:None,status=None,options=None,preview=False, *, remote_media=True, batch_media=None, report=True, media_folder='resources', write=write_payload):
+    def __init__(self,data,session,destination,cancel=lambda:None,status=None,options=None,preview=False, *, remote_media=True, batch_media=None, report=True, media_folder='resources', write=write_payload, probe=False):
         self.data=data;self.session=session;self.out=Path(destination);self.cancel=cancel
         self.preview=preview;self.retry=False;self.sticker_decoder=None
         self.preview_flac = False
+        self.probe = probe
         self.preferences=export_preferences(options or {})
         self.remote_media = remote_media
         self.skipped=set(self.preferences['skip_resource_types'])
@@ -172,7 +209,7 @@ class ResourceStore:
             self.stats={'available':0,'missing':0,'encrypted':0,'unsupported':0,'corrupt':0,'skipped':0}
             self.failed_downloads=set()
             self.download_outcomes={};self.prefer_direct=False
-            self.report=handles.enter_context(open(self.out/'resource-report.jsonl','w',encoding='utf-8')) if report else None
+            self.report=handles.enter_context(open(self.out/'resource-report.jsonl','w',encoding='utf-8')) if report and not probe else None
             self._handles = handles.pop_all()
 
     @cached_property
@@ -180,9 +217,9 @@ class ResourceStore:
         connection = sqlite3.connect((Path(self.tmp.name)/'index.db').as_uri(), uri=True)
         try:
             connection.executescript('BEGIN;' + FILE_INDEX + '''
-                CREATE TABLE refs (server TEXT,local TEXT,kind INTEGER,ctime INTEGER,source TEXT);
+                CREATE TABLE refs (server TEXT,local TEXT,kind INTEGER,ctime INTEGER,source TEXT,thumbs TEXT);
                 CREATE INDEX ref_server ON refs(server); CREATE INDEX ref_local ON refs(local,kind,ctime);
-                CREATE TABLE messages (server TEXT,shard INTEGER,row_key INTEGER,mode TEXT);
+                CREATE TABLE messages (server TEXT,shard INTEGER,local_id INTEGER);
                 CREATE INDEX message_server ON messages(server);
                 COMMIT;
             ''')
@@ -215,7 +252,7 @@ class ResourceStore:
     def _index_forward_media(self):
         if self.forward_indexed:return
         self._index()
-        bases = [(Path(self.data.msg_dir())/'attach', 0)]
+        bases = [(Path(self.data.msg_dir())/'attach', -1)]
         # A forwarded image may retain the original conversation's file hash.
         # Only index names here; copying still requires an explicit item match.
         if self.batch_media:
@@ -246,39 +283,54 @@ class ResourceStore:
             chat_ids={self.session}
             # The resource database has its OWN ChatName2Id map. Message DB
             # Name2Id rowids are not interchangeable with resource chat IDs.
-            for mapping in ('ChatName2Id','Name2Id'):
-                if mapping not in tables:continue
-                cols={r[1].lower():r[1] for r in con.execute('PRAGMA table_info('+quoted_identifier(mapping)+')')}
-                user=cols.get('user_name') or cols.get('username')
-                if user:
-                    for row in con.execute('SELECT rowid FROM '+quoted_identifier(mapping)+' WHERE '+quoted_identifier(user)+'=?',(self.session,)):
-                        chat_ids.update((row[0], str(row[0])))
+            try:
+                mapping = name_map(con, tables, chat=True)
+            except sqlite3.Error:
+                mapping = None
+            if mapping:
+                for row in optional_rows(con, f'SELECT id FROM {mapping} WHERE username=?',(self.session,)):
+                    chat_ids.update((row[0],str(row[0])))
             for table in tables:
                 q=quoted_identifier
-                cols={r[1].lower().replace('_',''):r[1] for r in con.execute('PRAGMA table_info('+q(table)+')')}
+                cols={r[1].lower().replace('_',''):r[1] for r in optional_rows(con, 'PRAGMA table_info('+q(table)+')')}
                 def column(*names):return next((cols[n] for n in names if n in cols),None)
                 server=column('messagesvrid','msgsvrid','svrid','serverid')
                 local=column('messagelocalid','msglocalid','localid','messageid','msgid')
                 chat=column('chatid','chatnameid','username','session')
                 timestamp=column('messagecreatetime','createtime','timestamp')
-                kind=column('messagelocaltype','localtype','messagetype','type')
+                kind=column('messagelocaltype','localtype','messagetype','msgtype')
                 if not server and not(local and chat):continue
+                hashes = {name for key,name in cols.items() if key.endswith(('md5','hash'))}
                 sql = 'SELECT * FROM '+q(table)
                 params = ()
                 if chat:
                     # Bind both types to preserve untyped older shards and allow indexed lookups.
                     params = tuple(chat_ids)
                     sql += ' WHERE '+q(chat)+' IN ('+','.join('?' for _ in params)+')'
-                for row in con.execute(sql, params):
+                for row in optional_rows(con, sql, params):
                     self.cancel()
                     if chat and str(row[chat]) not in chat_ids:continue
+                    try:
+                        msg_type = int(row[kind] or 0) & 0xffffffff if kind else 0
+                        created = int(row[timestamp] or 0) if timestamp else 0
+                    except (ValueError, TypeError, OverflowError):
+                        continue
+                    if not 0 <= created < 2**63:
+                        continue
+                    if created >= 10**12:  # millisecond timestamps in some resource tables
+                        created //= 1000
                     self.has_refs=True
-                    text='\n'.join(reference_text(v) for v in row if isinstance(v,(bytes,str)))
-                    self.index.execute('INSERT INTO refs VALUES (?,?,?,?,?)',
-                        (str(row[server]) if server and row[server] else None,
-                         str(row[local]) if local and chat and row[local] else None,
-                         (int(row[kind] or 0)&0xffffffff) if kind else 0,
-                         int(row[timestamp] or 0) if timestamp else 0,text))
+                    parts, thumbs = [], []
+                    for name, value in zip(row.keys(),row):
+                        if not isinstance(value,(bytes,str)):continue
+                        text = value.hex() if isinstance(value,bytes) and len(value)==16 and name in hashes else reference_text(value)
+                        parts.append(text)
+                        if 'thumb' in name.lower():
+                            thumbs.extend(HASH.findall(text.lower()))
+                    self.index.execute('INSERT INTO refs VALUES (?,?,?,?,?,?)',
+                        (str(row[server]) if server and row[server] and str(row[server])!='0' else None,
+                         str(row[local]) if local and chat and row[local] else None, msg_type, created,
+                         '\n'.join(parts), ' '.join(thumbs)))
         self.index.commit()
 
     def _source(self,msg):
@@ -288,17 +340,27 @@ class ResourceStore:
         if not self.has_refs:return source
         rows=[]
         server=str(msg.get('server_id') or '')
+        kind, stamp = int(msg.get('type') or 0), int(msg.get('create_time') or 0)
         if server and server!='0':
-            rows=list(self.index.execute('SELECT source FROM refs WHERE server=? ORDER BY ctime DESC LIMIT 8',(server,)))
+            rows=list(self.index.execute(
+                'SELECT source,thumbs FROM refs WHERE server=? AND (ctime IN (?,0) OR ?=0) '
+                'AND (kind IN (?,0) OR ?=0) ORDER BY ctime DESC LIMIT 8',(server,stamp,stamp,kind,kind)))
         if not rows and msg.get('local_id'):
-            args=(str(msg['local_id']),int(msg.get('type') or 0),int(msg.get('create_time') or 0))
-            rows=list(self.index.execute('SELECT source FROM refs WHERE local=? AND kind IN (?,0) AND ctime=?',args))
-            if not rows:
-                # A reused local_id must never silently attach a different
-                # message's media. Timestamp-less fallback is unambiguous only.
-                alternatives=list(self.index.execute('SELECT ctime,source FROM refs WHERE local=? AND kind IN (?,0)',args[:2]))
-                if len({t for t,_ in alternatives})==1:rows=[(s,) for _,s in alternatives]
-        return source+'\n'+'\n'.join(s for s, in rows)
+            # Never join a reused local ID to another time or another known server ID.
+            matches = list(self.index.execute(
+                'SELECT ctime,server,source,thumbs FROM refs WHERE local=? AND kind IN (?,0) AND ctime IN (?,0)',
+                (str(msg['local_id']),kind,stamp)))
+            exact = [r for r in matches if stamp and r[0] == stamp]
+            matches = exact or matches
+            ids = {r[1] for r in matches if r[1]}
+            if len(ids) <= 1 and (not ids or server in ('','0') or server in ids):
+                rows = [r[2:] for r in matches if exact or len(matches)==1]
+        thumbs = {h for _, hashes in rows for h in hashes.split()}
+        if thumbs:
+            hints = msg.get('_media') or {}
+            thumbs.update(hints.get('thumbnail_hashes', ()))
+            msg['_media'] = dict(hints, thumbnail_hashes=sorted(thumbs))
+        return source+'\n'+'\n'.join(text for text,_ in rows)
 
     def _candidates(self,msg):
         source=self._source(msg)
@@ -313,8 +375,10 @@ class ResourceStore:
         expected=Path(msg.get('extra',{}).get('filename') or '').suffix.lower()
         for value in dict.fromkeys(values):
             name=Path(str(value).replace(chr(92),'/')).name.casefold()
+            if kind in ('file','video') and HASH.match(name) and thumbnail_candidate(Path(name), hints):
+                continue
             if HASH.fullmatch(name):
-                suffixes = ('', '_h', '_t', '.h', '.t', '_hd', '.hd', '_thumb', '.thumb') if kind in ('image', 'emoji') else ('', '_h', '_t')
+                suffixes = IMAGE_SUFFIXES if kind in ('image', 'emoji') else ('', '_h')
                 # One indexed query per digest, retaining suffix, scope and path priority.
                 terms = ','.join(f'({i},?)' for i in range(len(suffixes)))
                 lookups = ' UNION ALL '.join(
@@ -323,8 +387,19 @@ class ResourceStore:
                 matches = self.index.execute(f'WITH terms(ord,t) AS (VALUES {terms}) {lookups} ORDER BY ord,scoped DESC,path',
                                              tuple(name+s for s in suffixes))
             else:
-                matches=list(self.index.execute(f'SELECT 0,path,scoped FROM ({self._files()}) WHERE name=? OR stem=? ORDER BY scoped DESC,path',(name,name)))
-                if len(matches)>1 and not any(s for _,_,s in matches):continue
+                # Only an explicit digest may search other conversations. A file's
+                # complete name must win over a stem such as "report.pdf" in "report.pdf.bak".
+                query = f'SELECT 0,path,scoped FROM ({self._files()}) WHERE scoped>=0 AND {{}}=? ORDER BY scoped DESC,path'
+                matches = self.index.execute(query.format('name'),(name,)).fetchall()
+                if not matches and not Path(name).suffix:
+                    matches = self.index.execute(query.format('stem'),(name,)).fetchall()
+                if len(matches)>1:
+                    scoped = [row for row in matches if row[2]]
+                    if len(scoped)!=1:
+                        msg['_media_ambiguous']=True
+                        continue
+                    # Preserve a single account-wide fallback, never choose between duplicates.
+                    if len(matches)>2:matches=scoped
             for _,path,_ in matches:
                 p=Path(path);ext=p.suffix.lower()
                 if kind in ('image','emoji') and ext not in ('','.dat','.pic','.thumb','.jpg','.jpeg','.png','.gif','.webp','.bmp','.wxgf'):continue
@@ -332,14 +407,9 @@ class ResourceStore:
                 if kind=='file' and expected and ext!=expected and ext in ('.jpg','.jpeg','.png','.gif','.webp','.bmp'):continue
                 paths[p]=None
         found=list(paths)
-        # Prefer the downloaded HD original, then the normal original, then a
-        # thumbnail. Never let a successful thumbnail hide an available original.
-        if kind in ('image','emoji'):
-            def tier(path):
-                stem=path.stem.lower()
-                return 2 if thumbnail_candidate(path,hints) else 0 if stem.endswith(('_h','.h','_hd','.hd')) else 1
-            found.sort(key=tier)
-        if not found and kind in ('image','emoji') and not self.forward_indexed and (not self.preview or self.retry):
+        if len(found)>1 and kind in ('image','emoji'):
+            return best_images(found, lambda path:thumbnail_candidate(path,hints))
+        if not found and kind in ('image','emoji') and any(HASH.search(str(v)) for v in values) and not self.forward_indexed and (not self.preview or self.retry):
             self._index_forward_media()
             return self._candidates(msg)
         return found
@@ -357,6 +427,23 @@ class ResourceStore:
             identity = hashlib.sha256(identity_source.encode()).hexdigest()[:24]
             media_extension = ext
         dest=self.out/self.media_folder/category/(identity+media_extension)
+        try:
+            self._save_attachment(source, dest, blob)
+        except CachedAttachmentUnavailable:
+            raise
+        except OSError as error:
+            raise AttachmentWriteError('附件写入失败，请检查目标文件夹的剩余空间和写入权限后重试。') from error
+        self.stats[status]+=1
+        name=Path(source).stem+ext if extension else Path(source).name
+        return {'kind':category,'path':dest.relative_to(self.out).as_posix(),'name':name,'status':status,'role':role}
+
+    def _save_attachment(self, source, dest, blob):
+        if self.probe:
+            if blob is None:
+                with read_cached(open, source, 'rb') as stream:
+                    if not read_cached(stream.read, 1):
+                        raise CachedAttachmentUnavailable('附件为空。')
+            return
         if dest.parent not in self._media_dirs:
             dest.parent.mkdir(parents=True,exist_ok=True)
             self._media_dirs.add(dest.parent)
@@ -374,9 +461,6 @@ class ResourceStore:
                 os.replace(temporary, dest)
             finally:
                 temporary.unlink(missing_ok=True)
-        self.stats[status]+=1
-        name=Path(source).stem+ext if extension else Path(source).name
-        return {'kind':category,'path':dest.relative_to(self.out).as_posix(),'name':name,'status':status,'role':role}
 
     def _download(self,url,limit):
         identity=hashlib.sha256(url.encode()).hexdigest()
@@ -519,22 +603,26 @@ class ResourceStore:
 
     def _lookup_reference(self,server):
         if not server or str(server)=='0':return None
-        table=self.data.msg_table_for(self.session);q=quoted_identifier
+        name = self.data.msg_table_for(self.session)
         if not self.messages_indexed:
-            self.messages_indexed=True
-            for shard,con in enumerate(self.data.msg_dbs):
-                if table not in self.data.tables_of(con):continue
-                try:cursor=con.execute('SELECT rowid,server_id FROM '+q(table));mode='rowid'
-                except sqlite3.OperationalError:cursor=con.execute('SELECT local_id,server_id FROM '+q(table));mode='local_id'
-                for row in cursor:
+            self.messages_indexed = True
+            for shard, con in enumerate(self.data.msg_dbs):
+                table = message_table(self.data.tables_of(con), name)
+                if not table:
+                    continue
+                for local_id, server_id in con.execute(f'SELECT local_id,server_id FROM {self.data.message_rows(con, table)}'):
                     self.cancel()
-                    if row[1]:self.index.execute('INSERT INTO messages VALUES (?,?,?,?)',(str(row[1]),shard,row[0],mode))
+                    if server_id:
+                        self.index.execute('INSERT INTO messages VALUES (?,?,?)', (str(server_id), shard, local_id))
             self.index.commit()
-        found=self.index.execute('SELECT shard,row_key,mode FROM messages WHERE server=? LIMIT 1',(str(server),)).fetchone()
-        if not found:return None
-        shard,row_key,mode=found;con=self.data.msg_dbs[shard]
-        _,select=message_projection(con,table)
-        row=con.execute('SELECT '+select+' FROM '+q(table)+' WHERE '+q(mode)+'=? LIMIT 1',(row_key,)).fetchone()
+        found = self.index.execute('SELECT shard,local_id FROM messages WHERE server=? LIMIT 1', (str(server),)).fetchone()
+        if not found:
+            return None
+        shard, local_id = found
+        con = self.data.msg_dbs[shard]
+        table = message_table(self.data.tables_of(con), name)
+        row = con.execute(f'SELECT * FROM {self.data.message_rows(con, table)} WHERE local_id=? AND CAST(server_id AS TEXT)=? LIMIT 1',
+                          (local_id, str(server))).fetchone()
         return self.data._build_msg(row,self.data._name2id(con),self.session,shard) if row else None
 
     def _quote(self,msg,depth):
@@ -572,12 +660,12 @@ class ResourceStore:
         msg['resource_status']='skipped'
         msg['resource_notice']='已按导出设置跳过'+label+'，保留消息与已有元数据。'
 
-    def enrich(self,msg,depth=0):
+    def enrich(self,msg,depth=0,*,repair=False):
         self.cancel()
         if depth==0:self.forward_remaining=5000
         msg=dict(msg);msg['extra']=dict(msg.get('extra') or {})
-        msg['avatar']=self._avatar(msg.get('sender_wxid','')) if self.preferences['include_avatars'] else ''
-        if self.preferences['include_avatars'] and not msg['avatar'] and msg.get('_forward_item'):msg['avatar']=self._forward_avatar(msg)
+        msg['avatar']=self._avatar(msg.get('sender_wxid','')) if not repair and self.preferences['include_avatars'] else ''
+        if not repair and self.preferences['include_avatars'] and not msg['avatar'] and msg.get('_forward_item'):msg['avatar']=self._forward_avatar(msg)
         kind=msg.get('kind')
         if kind=='text' and not msg.get('_media'):
             msg['resources']=[]
@@ -586,8 +674,9 @@ class ResourceStore:
         category={'image':'image','emoji':'image','video':'video','voice':'audio','file':'file'}.get(kind)
         skip=category in self.skipped
         skip_all=self.skipped==set(RESOURCE_TYPES)
+        if repair and (skip or not category):return None
         if skip:self._skip(msg,{'image':'图片/动画表情','video':'视频','audio':'语音','file':'文件内容'}[category])
-        if kind=='emoji':
+        if kind=='emoji' and not repair:
             game=msg['extra'].get('game_emoji') or describe_game(_xml(msg.get('content') or msg.get('_resource_source','')))
             if not game:
                 game=next((found for digest in (msg.get('_media') or {}).get('hashes',[]) if (found:=from_hash(digest))),None)
@@ -595,7 +684,7 @@ class ResourceStore:
                 msg['extra']['game_emoji']=game;msg['text']='['+game['label']+']'
                 image=game_image(game) if not skip else None
                 if image:resources.append(self._copy('wechat-game:'+game['md5'],'image',image,'.png'))
-        if kind=='emoji' and not skip and not resources:
+        if kind=='emoji' and not repair and not skip and not resources:
             original=msg.get('_media') or {}
             msg['_media']={name:list(original.get(name) or []) for name in ('keys','hashes','urls','paths','thumbnail_hashes','main_hashes')}
             self._emoticon_hints(msg)
@@ -627,14 +716,16 @@ class ResourceStore:
                     if converted:break
                 audio_diagnostics={'candidates_checked':checked}
                 if converted:
+                    if repair:msg['_media_stamp']=hashlib.sha256(candidate).digest()
                     resources.append(self._copy(converted,'audio',extension='.wav',identity_source=identity))
                 else:
+                    if repair:return None
                     audio_diagnostics['reason']=self.codec.audio_reason
                     # A failed conversion is an unsupported original, rather
                     # than an available audio resource that browsers cannot play.
                     resources.append(self._copy(identity,'original',blob,'.silk',status='unsupported'))
         oversized_preview = False
-        unavailable = False
+        unavailable = too_large = False
         if kind in ('image','emoji','video','file') and not skip and not any(r['role']=='main' for r in resources):
             if isinstance(self.data, FinderData):
                 candidates = self.data.media(msg)
@@ -643,34 +734,52 @@ class ResourceStore:
             for source, suffix in candidates:
                 self.cancel()
                 try:
-                    if kind in ('image','emoji'):
+                    if repair or kind!='video':
                         info=read_cached(source.stat)
-                        if info.st_size>128*1024*1024:continue
+                        if repair:
+                            if not info.st_size:continue
+                            msg['_media_stamp']=(info.st_size,info.st_mtime_ns,info.st_ino,info.st_ctime_ns)
+                    if kind in ('image','emoji'):
+                        if info.st_size>128*1024*1024:
+                            too_large = True
+                            continue
                         thumb=suffix == '.pic_thum' or thumbnail_candidate(source,msg.get('_media') or {})
+                        if repair and thumb:continue
                         # Repeated images share an output, but each message needs its own
                         # mutable paths and resource counts. Never cache failures or file bytes.
-                        stamp=(source,info.st_size,info.st_mtime_ns,info.st_ino,thumb)
+                        stamp=(source,info.st_size,info.st_mtime_ns,info.st_ino,thumb,repair)
                         saved=self._saved_images.get(stamp)
                         if saved:
-                            items,image_diagnostics=saved
+                            items,image_diagnostics,digest=saved
+                            if repair:msg['_media_stamp']=digest
                             resources.extend(map(dict,items))
                             self.stats['available']+=len(items)
                             break
                         raw=read_cached(source.read_bytes)
-                        decoded=self.keys.decode(raw,source,self._dat_paths(),(msg.get('_media') or {}).get('keys') or [])
-                        image=self.keys.rendered or (self.codec.image(decoded) if decoded else None)
+                        if repair:
+                            # Only already readable, local originals. Never re-run discovery or a remote fetch.
+                            if not image_type(raw):continue
+                            decoded = None
+                            image = self.codec.image(raw)
+                            if not image:continue
+                        else:
+                            decoded=self.keys.decode(raw,source,self._dat_paths(),(msg.get('_media') or {}).get('keys') or [])
+                            image=self.keys.rendered or (self.codec.image(decoded) if decoded else None)
                         if image:
                             first=len(resources)
                             resource=self._copy(source,'image',image,'.'+image_type(image)[0],role='thumbnail' if thumb else 'main')
-                            resource['quality']='thumbnail' if thumb else 'original'
+                            resource['quality']='thumbnail' if thumb else 'cached' if source.stem.lower().endswith('_c') else 'original'
+                            if self.preview and resource['quality']!='original':self.preview_dir=source.parent
+                            if repair:msg['_media_stamp']=hashlib.sha256(image).digest()
                             resources.append(resource)
                             if decoded and decoded.startswith(b'wxgf'):
                                 original=self._copy(source,'original',decoded,'.wxgf',role='original')
                                 original['name']='已解密的微信原图.wxgf';resources.append(original)
-                            image_diagnostics=dict(self.keys.diagnostics)
+                            image_diagnostics={} if repair else dict(self.keys.diagnostics)
                             if not self.preview:
                                 if len(self._saved_images)>=512:self._saved_images.clear()
-                                self._saved_images[stamp]=([dict(item) for item in resources[first:]],image_diagnostics)
+                                self._saved_images[stamp]=([dict(item) for item in resources[first:]],
+                                                           image_diagnostics,msg.get('_media_stamp'))
                             break
                         status='encrypted' if self.keys.reason in ('aes_key_unavailable','xor_unresolved','encrypted_media_unresolved') else 'unsupported' if decoded and decoded.startswith(b'wxgf') else 'corrupt'
                         if fallback is None:
@@ -682,7 +791,7 @@ class ResourceStore:
                             resources.append(self._copy(converted,'video',extension='.mp4',identity_source=source));break
                         if fallback is None:fallback=(source,'unsupported')
                     else:
-                        size = read_cached(source.stat).st_size
+                        size = info.st_size
                         if self.preview_flac and size > 8 * 1024**2:
                             oversized_preview = True
                             continue
@@ -704,8 +813,9 @@ class ResourceStore:
                     if fallback is None:fallback=(source,'corrupt')
         if not skip and skip_all and any(h.get('role') in ('thumbnail','source_icon') for h in (msg.get('_media') or {}).get('urls',[])):
             self._skip(msg,'卡片图片')
-        network_diagnostics=[] if skip or skip_all else self._network(msg,resources)
+        network_diagnostics=[] if repair or skip or skip_all else self._network(msg,resources)
         main=any(r['status']=='available' and r['role']=='main' for r in resources)
+        if repair and not main:return None
         if kind in ('image','emoji','video','voice','file') and not main and not skip:
             status='missing'
             if fallback:
@@ -721,6 +831,10 @@ class ResourceStore:
                 status='unsupported'
             if status=='missing':
                 self.stats['missing']+=1
+                if too_large:msg['_media_failure']='file_too_large'
+                elif unavailable:msg['_media_failure']='local_file_unreadable'
+                elif msg.get('_media_ambiguous'):msg['_media_failure']='ambiguous_filename'
+                else:msg['_media_failure']='local_file_missing'
             notices={'missing':'本机附件或有效 CDN 资源尚不可用，请在微信下载原文件后重新导出。',
                 'encrypted':'未取得通过完整校验的图片解密材料，已保留加密原文件。请保持微信登录，在微信打开原图后重新导出。',
                 'unsupported':'原文件已保存，但浏览器格式转换未成功。',
@@ -730,10 +844,14 @@ class ResourceStore:
                 msg['resource_notice']='本机未找到可用附件，已保留消息。'
             if unavailable and status=='missing':
                 msg['resource_notice']='导出时本机附件已清理或暂时无法读取，已保留消息。'
+            if too_large and status=='missing':
+                msg['resource_notice']='图片超过 128 MB，已跳过该文件，保留消息。'
+            elif msg.get('_media_failure')=='ambiguous_filename':
+                msg['resource_notice']='找到多个同名附件，无法确认对应文件，已保留消息。'
             if oversized_preview and status=='missing':
                 msg['resource_notice']='这段音频较大，请导出 HTML 后在对话里播放。'
             if kind=='voice' and status=='missing':
-                msg['resource_notice']='当前快照没有这条语音的数据。请在电脑微信完整播放语音，再点击预览右下角“刷新”重新连接并整理；图片恢复不会更新语音数据库。'
+                msg['resource_notice']='当前快照没有这条语音的数据。请在电脑微信完整播放语音，再点击预览右下角“刷新”重新连接并整理。'
             if kind=='voice' and status=='unsupported':
                 reason=audio_diagnostics.get('reason')
                 msg['resource_notice']={
@@ -774,9 +892,13 @@ class ResourceStore:
                 self.cancel();record['messages'].append(self.enrich(child,depth+1))
             record['count']=len(record['messages'])
             msg['forward']=record
-        if resources or msg.get('resource_status') or network_diagnostics:
+        if self.report is not None and (resources or msg.get('resource_status') or network_diagnostics):
+            thumb = not main and any(r.get('role')=='thumbnail' and r['status']=='available' for r in resources)
             self.report.write(json_line({'message_id':str(msg.get('server_id') or ''),'kind':kind,
+                'shard':msg.get('shard'),'local_id':msg.get('local_id'),'create_time':msg.get('create_time'),
                 'status':msg.get('resource_status','available'),'notice':msg.get('resource_notice',''),
+                'reason':msg.get('_media_failure') or image_diagnostics.get('reason') or audio_diagnostics.get('reason',''),
+                'thumbnail_only':thumb,'repaired':repair,
                 'resources':resources,'image_diagnostics':image_diagnostics,'audio_diagnostics':audio_diagnostics,
                 'network_diagnostics':network_diagnostics}))
         return msg

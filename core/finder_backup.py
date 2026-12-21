@@ -12,6 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
+from .paths import sqlite_stamp
 from wx4.reader import Wx4Data, _timestamp, packed_fields, sqlite_text, to_text
 
 DOMAIN = 'AppDomain-com.tencent.xin'
@@ -31,12 +32,11 @@ def _files(root, prefix):
     manifest = root/'Manifest.db'
     if not manifest.is_file() or manifest.is_symlink():
         raise ValueError('请选中单份 iPhone 备份的文件夹，里面应有 Manifest.db。')
-    stat = manifest.stat()
-    return _catalog(manifest, prefix, stat.st_size, stat.st_mtime_ns)
+    return _catalog(manifest, prefix, sqlite_stamp(manifest))
 
 
 @lru_cache(maxsize=4)
-def _catalog(manifest, prefix, size, modified):
+def _catalog(manifest, prefix, stamp):
     # Reuse only database names. A replaced Finder backup gets a new cache key.
     try:
         with closing(_connect(manifest)) as catalog:
@@ -98,7 +98,7 @@ class FinderData(Wx4Data):
         super().__init__(str(self.base), 'iphone:' + account, account_dir=str(self.base),
                          identity_from=identity_from)
 
-    def _scan_dbs(self):
+    def _scan_dbs(self, shard_errors=None, excluded_shards=()):
         for relative in self.files:
             if not ACCOUNT_DB.fullmatch(relative):
                 continue
@@ -179,13 +179,13 @@ class FinderData(Wx4Data):
     def _name2id(self, con):
         return {}
 
-    def _build_msg(self, row, names, session, shard, *, for_export=False):
+    def message_fields(self, row, names, session, shard, *, for_export=True):
         direction = row['real_sender_id']
         sender = self.wxid if direction == 0 else session
         if direction != 0 and session.endswith('@chatroom'):
             prefix = to_text(row['message_content'])[:256].split('\n', 1)[0].rstrip('\r')
             sender = prefix[:-1] if re.fullmatch(r'[\w.@-]+:', prefix) else ''
-        return super()._build_msg(row, {direction: sender}, session, shard, for_export=for_export)
+        return super().message_fields(row, {direction: sender}, session, shard, for_export=for_export)
 
     def media(self, msg):
         if msg.get('_forward_item') or type(msg.get('local_id')) is not int:
