@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import tempfile
 import uuid
 from collections import Counter
 from contextlib import ExitStack, closing
@@ -13,6 +14,8 @@ from urllib.parse import quote
 
 from .export_options import export_preferences, is_system_message
 from .incremental_source import SourceCheck, valid_time
+from .incremental_media import may_have_gaps, watch_history
+from .resources import BatchMediaIndex, ResourceStore
 from .paths import is_link, is_link_stat
 from .version import APP_NAME
 
@@ -45,8 +48,8 @@ def locate(folder):
     if not entry.is_file() or is_link(entry):
         raise ValueError('请选择 HTML 会话或批量归档文件夹。')
     # Only follow a redirect emitted by export_index to an immediate child.
-    with entry.open('rb') as stream:
-        header = stream.read(8192)
+    # Long escaped titles can push the redirect beyond the first 8 KiB.
+    header = index_bytes(entry)
     redirect = re.search(rb'<script>location\.replace\("([^/"]+)/index\.html"\);</script>', header)
     if not redirect:
         return entry
@@ -82,6 +85,8 @@ def read_index(raw):
         if (manifest['application'] != APP_NAME or not isinstance(manifest['session'], str)
                 or not isinstance(manifest['filters'].get('query',''), str)
                 or not isinstance(manifest['resource_summary'], dict) or 'theme' not in manifest
+                or any(type(n) is not int or n < 0 for n in manifest['resource_summary'].values())
+                or not isinstance(manifest['chunks'], list)
                 or not isinstance(manifest['name'], str) or not isinstance(manifest['exported_at'], str)
                 or export_preferences(manifest['export_options']) != manifest['export_options']
                 or type(manifest['count']) is not int or manifest['count'] < 0
@@ -97,13 +102,18 @@ def read_index(raw):
                     or not isinstance(groups, dict) or '' not in groups
                     or any(k and not GROUP.fullmatch(k) for k in groups)):
                 raise ValueError(DAMAGED)
+        files = set()
         for chunk in manifest['chunks']:
             group, slash, name = chunk['file'].rpartition('/')
             if (group not in groups or bool(group) != bool(slash) or not re.fullmatch(r'c[0-9]{6,}\.js', name)
-                    or type(chunk['count']) is not int or chunk['count'] <= 0):
+                    or chunk['file'] in files or type(chunk.get('gaps', False)) is not bool
+                    or type(chunk['count']) is not int or not 0 < chunk['count'] <= 500):
                 raise ValueError(DAMAGED)
+            files.add(chunk['file'])
     except (TypeError, KeyError, AttributeError, ValueError, IndexError, RecursionError):
         raise ValueError(DAMAGED) from None
+    if manifest.get('partial'):
+        raise ValueError('这份归档来自不完整的快照，请用完整快照重新导出后再增量更新。')
     if not eligible(dict(manifest['filters'], format='html', demo=manifest.get('demo', True)), {}):
         raise ValueError('演示归档、按关键词或消息类型筛选的归档不支持增量更新。')
     return manifest
@@ -171,11 +181,14 @@ def recheck(plan, cancel):
 
 
 class HtmlUpdate:
-    def __init__(self, account, previous=None, direction='both', before=0):
+    def __init__(self, account, previous=None, direction='both', before=0, *, row=None, progress=None):
         self.previous = previous or {}
+        self.repairs = row['repairs'] if row else None
+        self.path = row['path'] if row else None
+        self.progress = progress
         self.account = account
         self.info = self.previous.get('incremental', {})
-        self.before = before if direction != 'after' else 0
+        self.before = before if direction in ('before', 'both') else 0
         self.source = SourceCheck.from_manifest(previous, direction) if previous else SourceCheck()
         self.group = 'update-' + uuid.uuid4().hex if previous else ''
         self.prefix = self.group + '/' if self.group else ''
@@ -221,7 +234,7 @@ class HtmlUpdate:
         self.manifest = manifest
 
 
-def inspect_session(path, raw, account, archive, cancel):
+def inspect_session(path, raw, account, archive, cancel, batch_media=None):
     manifest = read_index(raw)
     username = manifest['session']
     legacy = 'incremental' not in manifest
@@ -244,20 +257,25 @@ def inspect_session(path, raw, account, archive, cancel):
     include_system = manifest['export_options']['include_system_messages']
     messages = (source.pending(archive._raw(username, start=source.start), cancel, archive, username)
                 if include_system else archive.messages(username, cancel=cancel, for_export=True, source_check=source))
-    with closing(messages):
+    repairs = {}
+    with ExitStack() as stack, closing(messages):
+        if may_have_gaps(manifest):
+            store = stack.enter_context(closing(ResourceStore(archive.data, username, path.parent, cancel,
+                options=manifest['export_options'], remote_media=False, batch_media=batch_media, probe=True)))
+            repairs = stack.enter_context(watch_history(source, path, manifest, store))
         counts = Counter(source.is_before for msg in messages if include_system or not is_system_message(msg))
     before, after = counts[True], counts[False]
     row = dict(path=path, manifest=manifest, checksum=hashlib.sha256(raw).digest(),
-               before=before, after=after, both=before+after)
+               before=before, after=after, both=before+after, repairs=repairs)
     if not legacy:
-        if not row['both'] and info.get('stamps'):
+        if not row['both'] and not repairs and info.get('stamps'):
             # A moved archive may have different file metadata but identical content.
             stamps = {g: fingerprint(path.parent/g, cancel, content=False)[1] for g in info['groups']}
             if stamps == info['stamps']:
                 return dict(row, stamps=stamps)
         stamps = verify(path, info['groups'], cancel)
     info['stamps'] = row['stamps'] = stamps
-    if not row['both']:
+    if not row['both'] and not repairs:
         return row
     if not isinstance(info.get('faces'), dict):
         # Older viewers used the latest generation's script for their entire face catalog.
@@ -297,14 +315,16 @@ def inspect(path, library, archive, cancel):
             raise ValueError('这是批量归档中的一个会话，请选择上一级批量归档文件夹。')
         paths = [path]
     rows = []
-    for entry in paths:
-        cancel()
-        try:
-            rows.append(inspect_session(entry, index_bytes(entry) if batch else raw, account, archive, cancel))
-        except ValueError as exc:
-            if batch:
-                raise ValueError(f'{entry.parent.name} · {exc}') from exc
-            raise
+    with ExitStack() as stack:
+        shared = BatchMediaIndex(stack.enter_context(tempfile.TemporaryDirectory(prefix='moect-check-'))) if batch else None
+        for entry in paths:
+            cancel()
+            try:
+                rows.append(inspect_session(entry, index_bytes(entry) if batch else raw, account, archive, cancel, shared))
+            except ValueError as exc:
+                if batch:
+                    raise ValueError(f'{entry.parent.name} · {exc}') from exc
+                raise
     if len({r['manifest']['session'] for r in rows}) != len(rows):
         raise ValueError(DAMAGED)
     checksum = hashlib.sha256(raw).digest() if batch else rows[0]['checksum']
@@ -312,7 +332,7 @@ def inspect(path, library, archive, cancel):
 
 
 def selected(plan, direction):
-    return [row for row in plan['rows'] if row[direction]]
+    return [row for row in plan['rows'] if row[direction] or row['repairs']]
 
 
 def preview(plan, token):
@@ -321,10 +341,11 @@ def preview(plan, token):
     for side in ('before', 'after', 'both'):
         rows = selected(plan, side)
         options[side] = dict(added=sum(r[side] for r in rows), changed=len(rows),
+                             repaired=sum(len(r['repairs']) for r in rows),
                              legacy=any(r['legacy'] for r in rows),
-                             remote=any(r['manifest']['export_options']['allow_remote_media'] for r in rows))
+                             remote=any(r[side] and r['manifest']['export_options']['allow_remote_media'] for r in rows))
     choices = [dict(direction=side, **options[side]) for side in ('before','after') if options[side]['added']]
-    if len(choices) == 2:
+    if len(choices) == 2 or (not choices and options['both']['repaired']):
         choices.append(dict(direction='both', **options['both']))
     return dict(token=token, name='批量归档' if plan['batch'] else views[0]['name'],
                 updated_at=max(v['exported_at'] for v in views), count=sum(v['count'] for v in views),

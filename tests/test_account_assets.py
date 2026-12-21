@@ -148,6 +148,47 @@ class AccountAssetTests(unittest.TestCase):
         for post in posts:self.assertEqual(post['author'],USER)
         self.assertIsNone(moment_from_row({'tid':1,'user_name':'friend','content':'anything'},USER))
 
+    def test_damaged_moment_cache_falls_back_to_a_valid_local_picture(self):
+        folder=self.root/'moments';folder.mkdir()
+        cache=self.root/'prepared';cache.mkdir()
+        (cache/'bad.png').write_bytes(PNG[:16])
+        local=Path(self.library['account_dir'])/'cache/2026-10/Sns'
+        local.mkdir(parents=True,exist_ok=True)
+        (local/(THUMB+'_h.png')).write_bytes(PNG)
+        item={'kind':'image','_media':{'hashes':[THUMB]}}
+        with closing(ResourceStore(self.archive.data,'',folder,remote_media=False)) as store:
+            resolver=MomentResources(store,cache)
+            resolver.cached[resolver.media_key(item)]={'status':'available','resources':[{'kind':'image','path':'bad.png'}]}
+            result=resolver.resolve(item,True,False)
+            self.assertEqual(result['status'],'available')
+            resource,=result['resources']
+            self.assertEqual((folder/resource['path']).read_bytes(),PNG)
+            self.assertEqual(store.stats['available'],1)
+
+    def test_moment_thumbnail_counts_missing_main_and_preview_regenerates_bad_jpeg(self):
+        from core.account_exporting import local_moments_previews
+        image={'kind':'image','_media':{'hashes':[THUMB]}}
+        post=next(p for p in MomentsCatalog(self.library,USER).posts() if p['id']=='100')
+        post['media']=[image]
+        local=Path(self.library['account_dir'])/'cache/2026-10/Sns'
+        local.mkdir(parents=True,exist_ok=True)
+        (local/(THUMB+'_t.png')).write_bytes(PNG)
+        self.archive.data.cache_root=self.root/'my-cache'
+        first,=local_moments_previews(self.archive,self.library,[post])
+        self.assertEqual(len(first['thumbnails']),1)
+        cached,=(self.root/'my-cache/previews').glob('moments-*.jpg')
+        cached.write_bytes(cached.read_bytes()[:16])
+        again,=local_moments_previews(self.archive,self.library,[post])
+        self.assertEqual(again['thumbnails'],first['thumbnails'])
+        with patch.object(MomentResources,'resolve',side_effect=AssertionError('valid thumbnail was ignored')):
+            hit,=local_moments_previews(self.archive,self.library,[post])
+            self.assertEqual(hit['thumbnails'],first['thumbnails'])
+        folder=self.root/'export';folder.mkdir()
+        with closing(ResourceStore(self.archive.data,'',folder,remote_media=False)) as store:
+            result=MomentResources(store).resolve(image,True,False)
+            self.assertEqual(result['status'],'thumbnail')
+            self.assertEqual((store.stats['available'],store.stats['missing']),(1,1))
+
     def test_moments_export_uses_verified_local_image_and_never_exports_media_credentials(self):
         destination=self.root/'moments';destination.mkdir()
         db=Path(self.library['root'])/'sns/sns.db'

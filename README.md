@@ -1,6 +1,6 @@
 # Moect 2.0.1 · Linux x86_64
 
-支持本地已解密的 4.x 备份、演示模式、会话预览、导出和只读 MCP。数据目录结构和使用方法见 [Linux 使用说明](Linux使用说明.txt)。
+支持本地已解密的 4.x 备份、演示模式、会话预览、导出和 MCP 聊天记录查询。数据目录结构和使用方法见 [Linux 使用说明](Linux使用说明.txt)。
 
 ## 在 Linux 桌面运行源码
 
@@ -12,7 +12,7 @@ python3.12 -m venv .venv
 .venv/bin/python app.py --demo
 ```
 
-常规启动时去掉 `--demo`。如需单独存储测试设置，可加 `--data-dir` 并指定独立目录。只读 MCP 的源码入口是 `mcp_server.py`。
+常规启动时去掉 `--demo`。如需单独存储测试设置，可加 `--data-dir` 并指定独立目录。MCP 的源码入口是 `mcp_server.py`。
 
 ## 修改界面
 

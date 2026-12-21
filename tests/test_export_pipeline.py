@@ -11,7 +11,8 @@ from unittest.mock import patch
 
 from core.data import Archive
 from core.archive_packaging import archive_files, package_folder
-from core.exporting import export_folder_name, export_session, safe_name
+from core import incremental
+from core.exporting import FORMATS, export_folder_name, export_index, export_session, safe_name, time_span
 from core.resources import ResourceStore, FILENAME, media_index_rows
 from core.service import Cancelled, Service
 from core.streaming import export_writes, write_payload
@@ -67,6 +68,38 @@ class ExportPipelineTests(unittest.TestCase):
         self.assertLessEqual(len((stem + '_12345678_assets').encode()), 255)
         folder = export_folder_name(name, '长昵称' * 20)
         self.assertLessEqual(len((folder + '_1234.zip').encode()), 255)
+
+    def test_long_escaped_title_does_not_hide_the_incremental_redirect(self):
+        page = self.root/'会话 #1'/'index.html'
+        page.parent.mkdir()
+        page.write_text('synthetic', encoding='utf-8')
+        export_index(self.root, [dict(name='群<&>' * 900, path=str(page), format='html', count=0)])
+        self.assertEqual(incremental.locate(self.root), page.resolve())
+
+    def test_unreadable_times_do_not_hide_the_actual_export_range(self):
+        library = fixture(self.root/'db', count=10)
+        table = Wx4Data.msg_table_for(SESSION)
+        with closing(sqlite3.connect(self.root/'db/message/message_0.db')) as db, db:
+            db.executemany(f'UPDATE "{table}" SET create_time=? WHERE local_id=?', [(None, 1), ('bad', 3)])
+        expected = 1800000000, 1800000002
+        self.assertEqual(time_span(iter([{}, dict(start_time=0, end_time=0)])), (None, None))
+        with closing(Archive(library)) as archive:
+            for fmt in sorted(FORMATS):
+                with self.subTest(fmt=fmt):
+                    out = self.root/fmt
+                    out.mkdir()
+                    result = export_session(archive, archive.sessions()[0], dict(format=fmt, quickExport=True),
+                                            out, ASSETS, lambda _: None, lambda: None)
+                    self.assertEqual(result['count'], 10)
+                    self.assertEqual((result['start_time'], result['end_time']), expected)
+                    if fmt == 'html':
+                        view = incremental.read_index(Path(result['path']).read_bytes())
+                        self.assertEqual(view['chunks'][0]['start_time'], 0)
+                        self.assertEqual(time_span(iter(view['chunks'])), expected)
+                    if fmt == 'sqlite':
+                        with closing(sqlite3.connect(result['path'])) as db:
+                            self.assertEqual(db.execute('SELECT last_timestamp FROM SessionTable').fetchone()[0], expected[1])
+                            self.assertEqual(db.execute(f'SELECT count(*) FROM {table} WHERE create_time=0').fetchone()[0], 2)
 
     def test_single_writer_preserves_order_and_joins_before_return(self):
         path = self.root/'asset'

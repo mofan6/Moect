@@ -16,9 +16,9 @@ from itertools import chain, islice
 from .account_assets import StickerCatalog,MomentsCatalog,HASH,moment_selection,moment_preview
 from .avatars import image_type
 from .exporting import safe_name,clean
-from .resources import ResourceStore
+from .resources import ResourceStore, IMAGE_VARIANT, best_images, thumbnail_candidate
 from .sticker_cache import StickerCache
-from .media_codec import encrypted_media_variants,media_type
+from .media_codec import encrypted_media_variants,media_type,valid_image
 from .version import APP_NAME,VERSION
 from .sns_codec import sns_variants
 from .themes import archive_viewer_template,archive_theme
@@ -254,6 +254,7 @@ class MomentResources:
                         for name in files:
                             if time.monotonic()>=deadline:break
                             stem=os.path.splitext(name)[0].lower()
+                            stem=IMAGE_VARIANT.sub('',stem)
                             digest=stem if len(stem)==32 else prefix+stem
                             # Previews only need this page. Avoid filesystem calls for unrelated files.
                             if self.wanted_hashes is not None and digest not in self.wanted_hashes:continue
@@ -267,13 +268,13 @@ class MomentResources:
     def local_candidates(self,hints):
         if not hints.get('hashes'):return []
         index=(self.source or self)._local_index()
-        result=[]
+        result={}
         for digest in hints.get('hashes',[]):
             for path in index.get(digest,[]):
-                thumbnail=digest in hints.get('thumbnail_hashes',[]) and digest not in hints.get('main_hashes',[]) or path.suffix.lower()=='.thumb' or any('thumb' in part.lower() for part in path.parts)
-                result.append((path,'thumbnail' if thumbnail else 'main'))
-        result.sort(key=lambda row:(row[1]!='main',row[0].suffix.lower()=='.tmp'))
-        return result
+                thumbnail=thumbnail_candidate(path,hints,digest) or any('thumb' in part.lower() for part in path.parent.parts[-2:])
+                result[path]='thumbnail' if thumbnail else 'main'
+        if len(result)<2:return list(result.items())
+        return [(p,result[p]) for p in best_images(result, lambda path:result[path]=='thumbnail')]
 
     def convert(self,path,kind,hints):
         store=self.resources
@@ -348,40 +349,59 @@ class MomentResources:
         if (kind=='image' and not include_images) or (kind=='video' and not include_videos):
             store.stats['skipped']+=1;return {'kind':kind,'status':'skipped','resources':[]}
         cached=self.cached.get(self.media_key(item)) if self.cached else None
-        if cached and self.cache:
+        thumbnails=[];failures=[]
+        if isinstance(cached,dict) and self.cache and isinstance(cached.get('resources'),list):
             copied=[]
-            for resource in cached.get('resources',[]):
-                if not allow_thumbnail and (cached.get('status')=='thumbnail' or resource.get('role')=='thumbnail'):
+            for resource in cached['resources']:
+                if not isinstance(resource,dict) or resource.get('kind') not in ('image','video') or not isinstance(resource.get('path'),str):
                     continue
                 try:
                     source=(self.cache/resource['path']).resolve()
                     if not source.is_relative_to(self.cache) or not source.is_file():continue
-                    if resource['kind']=='image' and source.stat().st_size>self.max_image_bytes:continue
-                    result=store._copy(source,resource['kind'],extension=source.suffix)
-                except OSError:
+                    if cached.get('status')=='thumbnail' or resource.get('role')=='thumbnail':
+                        if allow_thumbnail and resource['kind']=='image':thumbnails.append(source)
+                        continue
+                    if resource['kind']!=kind:continue
+                    # Only publish the verified bytes. A truncated cached image may still have a valid header.
+                    blob=None
+                    with source.open('rb') as stream:
+                        if kind=='image':
+                            size=os.fstat(stream.fileno()).st_size
+                            if not 0<size<=self.max_image_bytes:continue
+                            blob=stream.read(size+1)
+                            if len(blob)!=size or not valid_image(blob):continue
+                        else:
+                            media=media_type(stream.read(16))
+                            if not media or not media[1].startswith('video/'):continue
+                    result=store._copy(source,kind,blob,extension=source.suffix)
+                except (OSError,ValueError):
                     continue
                 if result:
                     if resource.get('role'):result['role']=resource['role']
                     copied.append(result)
             if copied:return {**cached,'resources':copied}
-        thumbnails=[];failures=[]
         for source,role in self.local_candidates(hints):
             if role=='thumbnail':thumbnails.append(source);continue
             resource=self.convert(source,kind,hints)
             if resource:return {'kind':kind,'status':'available','resources':[resource]}
             if self.last_failure:failures.append(dict(self.last_failure))
+        preview=[]
         if include_images and allow_thumbnail:
             for source in thumbnails:
                 resource=self.convert(source,'image',hints)
                 if resource:
-                    resource['role']='thumbnail';return {'kind':kind,'status':'thumbnail','resources':[resource]}
+                    resource['role']='thumbnail'
+                    preview.append(resource)
+                    break
                 if self.last_failure:failures.append(dict(self.last_failure))
+        # A thumbnail can be shown while the full attachment is still missing.
+        result={'kind':kind,'status':'missing','resources':preview}
         if failures:
             failure=next((value for value in failures if value['status']=='encrypted'),failures[0])
-            store.stats[failure['status']]+=1
-            return {'kind':kind,'status':failure['status'],'reason':failure['reason'],
-                    'diagnostics':failure,'resources':[]}
-        store.stats['missing']+=1;return {'kind':kind,'status':'missing','resources':[]}
+            result.update(status=failure['status'],reason=failure['reason'],diagnostics=failure)
+        store.stats[result['status']]+=1
+        if preview:result['status']='thumbnail'
+        return result
 
 
 def _local_moment_resolver(resources, library, images, *, index_seconds, max_image_bytes):
@@ -418,7 +438,7 @@ def local_moments_previews(archive,library,posts):
                         try:
                             with source.open('rb') as stream:
                                 value=stream.read(128*1024+1)
-                            if 0<len(value)<=128*1024:
+                            if len(value)<=128*1024 and value.startswith(b'\xff\xd8\xff') and value.endswith(b'\xff\xd9'):
                                 blob=value
                                 break
                         except OSError:
@@ -568,7 +588,7 @@ def export_moments(archive,library,payload,folder,assets,progress,cancel,status)
             if item['create_time']:
                 try:item['time_str']=datetime.fromtimestamp(item['create_time'],WECHAT_TIME_ZONE).strftime('%Y-%m-%d %H:%M:%S')
                 except (ValueError,OverflowError,OSError):item['time_str']='时间未知'
-            resources.report.write(json_line({'id':item['id'],'status':item['status'],'media_status':item['media_status'],
+            resources.report.write(json_line({'id':item['id'],'create_time':item['create_time'],'status':item['status'],'media_status':item['media_status'],
                                               'media_diagnostics':item['media_diagnostics']}))
             data['items'].append(item)
             progress(count,total)

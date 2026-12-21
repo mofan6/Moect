@@ -66,8 +66,11 @@ class LinuxUiTests(unittest.TestCase):
                 if(action === 'online_status' || action === 'online_check') result = online;
                 if(action === 'tutorial_status') result = {seen:true};
                 if(action === 'choose_archive') result = {backups:[{id:'unique',name:'合成备份',wxid:'wxid_mock'}]};
-                if(action === 'open_backup' || action === 'demo'){
+                if(action==='open_backup' && window.requirePartial && payload.confirm_partial!=='bound'){
+                  result={partial:{detail:'可打开 2 个会话，记录可能不完整。',token:'bound'}};
+                }else if(action === 'open_backup' || action === 'demo'){
                   state.library = {profile:{name:'合成账号',wxid:'wxid_mock'},demo:action==='demo'};
+                  if(window.requirePartial) state.library.partial_shards=1;
                   state.session_scope = 'test';
                   result=state;
                 }
@@ -94,6 +97,25 @@ class LinuxUiTests(unittest.TestCase):
                    'refresh_assets','update_download','update_apply'}
         self.assertFalse(set(self.page.evaluate('calls.map(c=>c.action)')) & blocked)
         self.assertEqual(self.errors, [])
+
+    def test_partial_backup_requires_a_second_click_and_resets_on_uid_change(self):
+        page = self.page
+        page.evaluate('window.requirePartial=true')
+        page.locator('#nav-settings').click()
+        page.get_by_role('button',name='打开备份',exact=True).last.click()
+        dialog = page.get_by_role('dialog',name='打开备份',exact=True)
+        dialog.get_by_role('button',name='选择备份文件夹',exact=True).click()
+        load = dialog.get_by_role('button',name='打开会话',exact=True)
+        load.click()
+        expect(dialog.get_by_role('status')).to_contain_text('记录可能不完整')
+        dialog.get_by_role('textbox').fill('wxid_changed')
+        expect(dialog.get_by_role('status')).to_have_count(0)
+        load.click()
+        dialog.get_by_role('button',name='仅打开可用部分',exact=True).click()
+        expect(dialog).to_be_hidden()
+        expect(page.get_by_text('当前仅显示可读取的记录',exact=False)).to_be_visible()
+        self.assertEqual(page.evaluate("calls.filter(c=>c.action==='open_backup').map(c=>c.payload.confirm_partial||'')"),
+                         ['','','bound'])
 
     def test_desktop_backup_and_mcp(self):
         page = self.page

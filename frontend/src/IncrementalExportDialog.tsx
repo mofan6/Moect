@@ -6,7 +6,7 @@ import {toast} from '@/components/ui/toast'
 import {call} from './native'
 
 const labels={before:'补更早的',after:'补最新的',both:'两边都补'}
-type Choice={direction:keyof typeof labels;added:number;changed:number;legacy:boolean;remote:boolean}
+type Choice={direction:keyof typeof labels;added:number;repaired:number;changed:number;legacy:boolean;remote:boolean}
 type Preview={token:string;name:string;updated_at:string;count:number;batch:number;choices:Choice[];selected?:Choice}
 export type OpenIncremental=(event:MouseEvent<HTMLElement>,id?:string)=>void
 
@@ -70,7 +70,7 @@ export function useIncrementalExport(connected:boolean,onQueued:()=>void){
             <span>已有 {preview.count.toLocaleString()} 条</span>
             {!!preview.batch&&choice&&<span>{preview.batch.toLocaleString()} 个会话中有 {choice.changed.toLocaleString()} 个可更新</span>}
             {!canChoose&&<span className="font-medium text-foreground">
-              {choice?(choice.direction==='before'?'补更早的 ':'新增 ')+choice.added.toLocaleString()+' 条':'暂无新增消息'}
+              {choice?.added?(choice.direction==='before'?'补更早的 ':'新增 ')+choice.added.toLocaleString()+' 条':'暂无新增消息'}
             </span>}
           </div>
           {canChoose&&<div role="group" aria-label="补充范围" className="grid grid-cols-3 gap-1 rounded-2xl bg-black/[0.04] p-1 dark:bg-white/[0.06]">
@@ -82,6 +82,7 @@ export function useIncrementalExport(connected:boolean,onQueued:()=>void){
                 <span className="block text-xs tabular-nums">{option.added.toLocaleString()} 条</span>
               </button>)}
           </div>}
+          {!!choice?.repaired&&<p className="text-xs text-foreground/80">本机找到 {choice.repaired.toLocaleString()} 个可补齐的附件，更新时会一并补上。</p>}
           {choice?.legacy&&<p className="text-[13px] leading-relaxed text-amber-800 dark:text-amber-200">这是旧版归档，请确认账号和会话内容无误。更新时会一并升级归档。</p>}
           {choice?.remote&&<p className="text-xs text-foreground/80">沿用上次设置，允许联网补充新增消息的资源。</p>}
         </div>:

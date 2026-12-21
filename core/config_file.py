@@ -1,4 +1,5 @@
 """Keep a single desktop writer per data directory without locking out read-only MCP."""
+import errno
 import json
 import os
 from contextlib import nullcontext
@@ -6,8 +7,13 @@ from contextlib import nullcontext
 
 def _lock(path):
     # config.json itself is atomically replaced. Keep a stable, empty sibling instead.
+    return locked_file(path.with_name('.config.lock'), '无法独占配置目录。若 Moect 已经打开，请使用原窗口或退出后重试。')
+
+
+def locked_file(path, busy):
+    """Non-blocking inter-process lock. Closing the stream releases it."""
     try:
-        stream = path.with_name('.config.lock').open('a+b')
+        stream = path.open('a+b')
     except OSError as exc:
         raise OSError(f'无法打开配置目录，请检查读写权限。\n{path.parent}') from exc
     try:
@@ -20,7 +26,9 @@ def _lock(path):
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
         stream.close()
-        raise OSError('无法独占配置目录。若 Moect 已经打开，请使用原窗口或退出后重试。') from exc
+        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+            raise
+        raise BlockingIOError(busy) from exc
     return stream
 
 

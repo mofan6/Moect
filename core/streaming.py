@@ -152,36 +152,10 @@ def write_archive_data(folder, template, marker, data, cancel):
         html.write(after)
 
 
-class BufferedTextWriter:
-    def __init__(self, path, threshold=DEFAULT_FLUSH_THRESHOLD, encoding='utf-8'):
-        self.file = open(path, 'w', encoding=encoding, newline='')
-        self.parts = []
-        self.size = 0
-        self.threshold = threshold
-
-    def write(self, text):
-        if not text:
-            return
-        self.parts.append(text)
-        self.size += len(text.encode('utf-8'))
-        if self.size >= self.threshold:
-            self.flush()
-
-    def flush(self):
-        if self.parts:
-            self.file.write(''.join(self.parts))
-            self.parts.clear()
-            self.size = 0
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        try:
-            if not exc_type:
-                self.flush()
-                self.file.flush()
-                os.fsync(self.file.fileno())
-        finally:
-            self.file.close()
-
+@contextmanager
+def buffered_text_writer(path, threshold=DEFAULT_FLUSH_THRESHOLD, encoding='utf-8'):
+    """Let TextIOWrapper encode once and buffer bytes in the underlying stream."""
+    with open(path, 'w', encoding=encoding, newline='', buffering=threshold) as writer:
+        yield writer
+        writer.flush()
+        os.fsync(writer.fileno())

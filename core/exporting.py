@@ -9,9 +9,10 @@ from datetime import datetime
 from pathlib import Path
 from posixpath import relpath
 from urllib.parse import quote
-from .streaming import BufferedTextWriter, export_writes, json_line, write_payload
+from .streaming import buffered_text_writer, export_writes, json_line, write_payload
 from .resources import ResourceStore
 from .version import VERSION,APP_NAME
+from .incremental_media import gap, watch_history
 from .export_options import export_preferences,is_system_message
 from .themes import theme_archive,archive_viewer_template,archive_theme
 from .inline_faces import ArchiveFaces
@@ -165,15 +166,33 @@ def csv_cell(value):
     return "'" + value if CSV_FORMULA.match(value) else value
 
 
+def time_span(records):
+    """Combine task summaries or HTML chunks without treating unknown times as 1970."""
+    first = last = None
+    for row in records:
+        start, end = row.get('dated_span') or (row.get('start_time'), row.get('end_time'))
+        if start and (first is None or start < first):
+            first = start
+        if end and (last is None or end > last):
+            last = end
+    return first, last
+
+
 def write_html_chunks(folder, filename_prefix, records, progress=lambda _: None, write=write_payload, *, split_at=0):
     chunks, parts, stamps = [], [], []
     size = count = 0
+    gaps = False
     encode = json.JSONEncoder(ensure_ascii=False).encode
 
     def flush():
         filename = filename_prefix + '%06d.js' % (len(chunks)+1)
         write(folder/filename, b'window.__wxChunk=['+b', '.join(parts)+b'];')
-        chunks.append(dict(file=filename,count=len(parts),start_time=min(stamps),end_time=max(stamps)))
+        chunk = dict(file=filename, count=len(parts), start_time=min(stamps), end_time=max(stamps), gaps=gaps)
+        # Keep 0 in viewer bounds for filtering. Only mixed chunks need separate task bounds.
+        if bool(chunk['start_time']) != bool(chunk['end_time']):
+            dated = [t for t in stamps if t]
+            chunk['dated_span'] = [min(dated), max(dated)]
+        chunks.append(chunk)
         parts.clear()
         stamps.clear()
 
@@ -183,6 +202,8 @@ def write_html_chunks(folder, filename_prefix, records, progress=lambda _: None,
         if parts and (size+length>4*1024*1024 or len(parts)>=500 or count == split_at):
             flush()
             size = 0
+            gaps = False
+        gaps = gaps or gap(record)
         parts.append(encoded)
         stamps.append(record.get('create_time') or 0)
         size += length
@@ -212,9 +233,9 @@ def materialize_forward(msg,folder,template,exported_at,cancel):
         'exported_at':exported_at,'count':len(messages),'forward':True,'notice':forward.get('notice','')}
     if not (folder/(stem+'.html')).exists():
         # Save full nested content before replacing child trees with page cards.
-        with BufferedTextWriter(folder/(stem+'.json')) as writer:
+        with buffered_text_writer(folder/(stem+'.json')) as writer:
             writer.write(json.dumps({'metadata':meta,'messages':messages},ensure_ascii=False))
-        with BufferedTextWriter(folder/(stem+'.txt')) as writer:
+        with buffered_text_writer(folder/(stem+'.txt')) as writer:
             writer.write(title+'\n\n')
             for child in messages:
                 cancel();writer.write('['+child.get('time_str','')+'] '+child.get('sender','')+'\n'+readable_text(child)+'\n\n')
@@ -262,6 +283,9 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
                                       remote_media=preferences['allow_remote_media'], batch_media=batch_media,
                                       write=write, media_folder='media' if fmt=='sqlite' else 'resources')
             stack.callback(resources.close)
+            if html_update and html_update.repairs:
+                stack.enter_context(watch_history(html_update.source, html_update.path, html_update.previous, resources,
+                                                 expected=html_update.repairs, prefix=prefix, progress=html_update.progress))
 
         processed = 0
         def on_scan(scanned):
@@ -278,8 +302,10 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
             nonlocal first_time, last_time, processed
             for msg in messages:
                 if not preferences['include_system_messages'] and is_system_message(msg):continue
-                first_time=msg['create_time'] if first_time is None else first_time
-                last_time=msg['create_time']
+                # Invalid timestamps become 0 and can sort before or after dated rows.
+                if stamp := msg['create_time']:
+                    first_time = first_time or stamp
+                    last_time = stamp
                 message = resources.enrich(msg) if resources else msg
                 processed += 1
                 yield message
@@ -328,13 +354,15 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
             face_paths = faces.write(out, script=local_faces)
             manifest = dict(**meta, count=count, chunks=chunks,
                             resource_summary=resources.stats if resources else {})
+            if options.get('_partial'):
+                manifest['partial'] = True
             if not html_update:
                 config = json.dumps(manifest, ensure_ascii=False).replace('<', '\\u003c')
                 (out / 'index.html').write_text(template.replace('__MANIFEST__', config), encoding='utf-8')
             path = out / 'index.html'
         else:
             path = folder / (stem + '.' + fmt)
-            with BufferedTextWriter(path, encoding='utf-8-sig' if fmt=='csv' else 'utf-8') as writer:
+            with buffered_text_writer(path, encoding='utf-8-sig' if fmt=='csv' else 'utf-8') as writer:
                 if fmt=='json': writer.write('{"metadata":' + json.dumps(meta, ensure_ascii=False) + ',"messages":[')
                 if fmt=='jsonl': writer.write(json_line({'metadata':meta}))
                 if fmt in ('txt','md'):

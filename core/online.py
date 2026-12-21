@@ -60,7 +60,7 @@ class OnlineChannel:
     def __init__(self,service,config=None):
         self.root=service.root/'online';self.lock=threading.RLock()
         self.pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='public-channel')
-        self.feed=None;self.envelope=None;self.checked_at='';self.error='';self.checking=False;self.started=False
+        self.feed=None;self.envelope=None;self.notices=[];self.checked_at='';self.error='';self.checking=False;self.started=False
         self.revision=0;self.visible={};self.initial_check_done=False
         try:self.config=config if config is not None else json.loads((service.assets/'online-config.json').read_text(encoding='utf-8'))
         except (OSError,ValueError):self.config={}
@@ -73,14 +73,14 @@ class OnlineChannel:
             key=self.config.get('public_key')
             self.configured=isinstance(key,str) and bool(key.strip())
         except (ValueError,TypeError):pass
-        try:self.saved=json.loads((self.root/'state.json').read_text(encoding='utf-8'))
-        except (OSError,ValueError):self.saved={}
-        if not isinstance(self.saved,dict):self.saved={}
-        self.read=set(v for v in self.saved.get('read',[]) if isinstance(v,str)) if isinstance(self.saved.get('read',[]),list) else set()
-        self.sequence=self.saved.get('sequence',0)
+        try:saved=json.loads((self.root/'state.json').read_text(encoding='utf-8'))
+        except (OSError,ValueError):saved={}
+        if not isinstance(saved,dict):saved={}
+        self.read=set(v for v in saved.get('read',[]) if isinstance(v,str)) if isinstance(saved.get('read',[]),list) else set()
+        self.sequence=saved.get('sequence',0)
         if type(self.sequence) is not int or self.sequence<0:self.sequence=0
-        if self.configured and self.saved.get('envelope'):
-            try:self._accept(self.saved['envelope'],persist=False)
+        if self.configured and saved.get('envelope'):
+            try:self._accept(saved['envelope'],persist=False)
             except ValueError:pass
 
     def _save(self):
@@ -90,6 +90,18 @@ class OnlineChannel:
 
     def _accept(self,envelope,persist=True):
         data=verify_feed(envelope,self.config['public_key'],self.hosts,minimum_sequence=self.sequence)
+        # Parse and sort once per verified feed. Visibility still follows the live clock.
+        deadline = timestamp(data['expires_at'])
+        current = version(VERSION)
+        notices = []
+        for item in data['announcements']:
+            if item.get('min_version') and current < version(item['min_version']):
+                continue
+            if item.get('max_version') and current > version(item['max_version']):
+                continue
+            expiry = min(deadline, timestamp(item['expires_at'])) if item.get('expires_at') else deadline
+            notices.append((timestamp(item['published_at']), expiry, item))
+        self.notices = sorted(notices, key=lambda row: row[0], reverse=True)
         previous=self.feed
         self.feed=data;self.envelope=envelope;self.sequence=data['sequence'];self.revision+=1
         try:
@@ -108,23 +120,17 @@ class OnlineChannel:
             except OSError:pass
 
     def _active_notices(self):
-        if not self.feed or timestamp(self.feed['expires_at'])<=time.time():return []
-        now=time.time();current=version(VERSION);items=[]
-        for item in self.feed['announcements']:
-            if timestamp(item['published_at'])>now:continue
-            if item.get('expires_at') and timestamp(item['expires_at'])<=now:continue
-            if item.get('min_version') and current<version(item['min_version']):continue
-            if item.get('max_version') and current>version(item['max_version']):continue
-            items.append({**item,'read':item['id'] in self.read})
-        return sorted(items,key=lambda i:timestamp(i['published_at']),reverse=True)
+        now = time.time()
+        return [item for start, end, item in self.notices if start <= now < end]
 
     def status(self,details=False):
         with self.lock:
             notices=self._active_notices()
             result={'configured':self.configured,'checking':self.checking,'checked_at':self.checked_at,'error':self.error,
-                    'revision':self.revision,'unread_count':sum(not i['read'] for i in notices),
+                    'revision':self.revision,'unread_count':sum(i['id'] not in self.read for i in notices),
                     'initial_check_done':self.initial_check_done}
-            if details:result['announcements']=notices
+            if details:
+                result['announcements'] = [dict(item, read=item['id'] in self.read) for item in notices]
             return result
 
     def _opener(self):return urllib.request.build_opener(TrustedRedirect(self.hosts))
@@ -170,13 +176,15 @@ class OnlineChannel:
         if not isinstance(uid,str):raise ValueError('公告编号无效')
         with self.lock:
             if uid not in {i['id'] for i in self._active_notices()}:raise ValueError('该公告已不可用')
+            if uid in self.read:
+                return self.status(True)
             elapsed,started=self.visible.get(uid,(0,None))
             if started is not None:elapsed+=max(0,time.monotonic()-started)
-            if uid not in self.read and elapsed<2:raise ValueError('请阅读两秒后再确认')
-            already=uid in self.read;self.read.add(uid)
+            if elapsed<2:raise ValueError('请阅读两秒后再确认')
+            self.read.add(uid)
             try:self._save()
             except OSError:
-                if not already:self.read.discard(uid)
+                self.read.discard(uid)
                 raise ValueError('已读状态未保存，请检查数据目录写入权限。') from None
             self.revision+=1
         return self.status(True)

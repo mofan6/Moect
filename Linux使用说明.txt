@@ -22,7 +22,7 @@ Moect 2.0.1 · Linux x86_64
   导出目录默认在 ~/Documents/Moect/exports，可在设置里更改。
   勾选 ZIP 密码加密后，密码仅在本次运行期间记住。请自行妥善保管。
   本地设置默认存放在 ~/.local/share/Moect，也支持 XDG_DATA_HOME。
-  只读 MCP 通过同目录的 MoectMCP 启动。具体配置见设置中的 MCP 接口教程。
+  MCP 通过同目录的 MoectMCP 启动，可重读本地备份、搜索和统计消息。按需建立的索引和查询缓存可在设置中清理。具体配置见设置中的 MCP 接口教程。
 
 检查更新
   点击左下角「检查更新」会查询 GitHub 最新正式版。发现新版后点击

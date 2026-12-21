@@ -5,19 +5,11 @@ import sqlite3
 from contextlib import ExitStack, closing
 from pathlib import Path
 from wx4.reader import Wx4Data, backup_uri, database_files, message_db_name
+from wx4.message_schema import message_table, session_rows
 from .avatars import AvatarStore
-
-FIELDS = ('local_id', 'server_id', 'local_type', 'sort_seq', 'real_sender_id',
-          'create_time', 'message_content', 'compress_content', 'packed_info_data')
 
 # Match SQLite's native ORDER BY across shards, including damaged timestamps.
 _TIME_ORDER = {type(None): 0, int: 1, float: 1, str: 2, bytes: 3}
-
-
-def message_projection(connection, table):
-    with closing(connection.execute(f'PRAGMA table_info("{table}")')) as schema:
-        columns = {row[1] for row in schema}
-    return columns, ','.join(f'"{name}"' if name in columns else f'NULL AS "{name}"' for name in FIELDS)
 
 
 def time_bounds(start, end):
@@ -32,12 +24,27 @@ def time_bounds(start, end):
 
 
 class Archive:
-    def __init__(self, library, *, cache_root=None, identity_from=None, session_ids=None):
+    def __init__(self, library, *, cache_root=None, identity_from=None, session_ids=None, shard_errors=None):
         self.session_ids = session_ids
+        expected = library.get('message_files')
+        excluded = set(library.get('excluded_shards', ()))
+        # A partially usable shard appears in both lists. Recheck its tables
+        # on reopen instead of accidentally dropping all its valid chats.
+        recheck = excluded.intersection(expected or ())
+        if recheck:
+            shard_errors = {}
         self.data = Wx4Data(library['root'], library.get('wxid', ''),
                             account_dir=library.get('media_dir') or library.get('account_dir'),
-                            identity_from=identity_from)
+                            identity_from=identity_from, shard_errors=shard_errors,
+                            excluded_shards=excluded-recheck)
         try:
+            if ((expected and expected != self.data.message_files)
+                    or (recheck and set(shard_errors) != recheck)):
+                raise ValueError('消息库文件列表已改变，请重新打开备份或刷新快照。')
+            if expected and not any(Path(p).name=='session.db' for p in excluded):
+                session = self.data._db_rel('session')
+                if not session or 'SessionTable' not in self.data.tables_of(self.data._conns.get(session)):
+                    raise ValueError('会话库已变化，请重新打开备份或刷新快照。')
             self.data.cache_root = cache_root or library.get('storage_root')
             for con in self.data._conns.values():
                 if con:
@@ -84,18 +91,17 @@ class Archive:
             # Cursors carry integers only. Recover an unknown time at the page boundary.
             if ts == 0 and type(old_shard) is int and 0 <= old_shard < len(self.data.msg_dbs):
                 origin = self.data.msg_dbs[old_shard]
-                if table in self.data.tables_of(origin):
-                    pivot = origin.execute(f'SELECT create_time FROM "{table}" WHERE local_id = ?', (local_id,)).fetchone()
+                if physical := message_table(self.data.tables_of(origin), table):
+                    pivot = origin.execute(f'SELECT create_time FROM {self.data.message_rows(origin, physical)} WHERE local_id = ?', (local_id,)).fetchone()
                     if pivot is not None:
                         ts = pivot[0]
         streams = []
         with ExitStack() as cursors:
             for shard, con in enumerate(self.data.msg_dbs):
-                if table not in self.data.tables_of(con):
+                physical = message_table(self.data.tables_of(con), table)
+                if not physical:
                     continue
-                cols, select = message_projection(con, table)
-                if not {'local_id', 'create_time', 'message_content'} <= cols:
-                    raise ValueError('消息表结构不受支持，请保留原始数据并更新适配层。')
+                rows = self.data.message_rows(con, physical)
                 clauses, args = time_bounds(start, end)
                 if before is not None:
                     clauses.append('((create_time IS NULL AND ? IS NOT NULL) OR create_time < ? '
@@ -104,7 +110,7 @@ class Archive:
                 where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
                 order = 'DESC' if descending else 'ASC'
                 cursor = cursors.enter_context(closing(con.execute(
-                    f'SELECT {select} FROM "{table}"{where} ORDER BY create_time {order}, local_id {order}', args)))
+                    f'SELECT * FROM {rows}{where} ORDER BY create_time {order}, local_id {order}', args)))
                 names = self.data._name2id(con)
                 def stream(cur=cursor, s=shard, ns=names):
                     for row in cur:
@@ -179,33 +185,71 @@ class Archive:
         total = 0
         for con in self.data.msg_dbs:
             cancel()
-            if table in self.data.tables_of(con):
-                total += con.execute(f'SELECT count(*) FROM "{table}"{condition}', args).fetchone()[0]
+            if physical := message_table(self.data.tables_of(con), table):
+                source = self.data.message_rows(con, physical) if condition else f'"{physical}"'
+                total += con.execute(f'SELECT count(*) FROM {source}{condition}', args).fetchone()[0]
         return total
 
 
-def validate_root(root):
+def validate_root(root, *, problems=None, expected=()):
+    """Keep ordinary imports strict. Partial mode is explicit and never guesses shard numbers."""
     path = Path(root).resolve()
     session = None
-    messages = False
+    messages = set()
     for database in database_files(path):
         if database.name == 'session.db':
             session = database
-        elif message_db_name(database.name):
-            messages = True
-        if session and messages:
-            break
-    if not session or not messages:
+        elif name := message_db_name(database.name):
+            messages.add(database.relative_to(path).with_name(name))
+    if not messages or (not session and (problems is None or not (path/'message').is_dir())):
         raise ValueError('请选择包含 session、contact、message 子目录的已解密备份。')
+    if problems is not None:
+        for rel in expected:
+            relative = Path(rel)
+            name = message_db_name(relative.name)
+            if name and relative.with_name(name) not in messages:
+                problems[str(relative)] = 'missing'
+    if not session:
+        problems[str(Path('session')/'session.db')] = 'missing'
+        return str(path)
     try:
         with session.open('rb') as f:
             if f.read(16) != b'SQLite format 3\x00':
-                raise ValueError('此目录的数据库已加密，请选择已解密的备份。')
-        con = sqlite3.connect(backup_uri(session), uri=True)
-        try:
-            con.execute('SELECT 1 FROM SessionTable LIMIT 1').fetchone()
-        finally:
-            con.close()
-    except sqlite3.Error as e:
-        raise ValueError('备份数据库无法读取或格式不兼容。') from e
+                raise ValueError('此目录的数据库已加密或损坏，请选择已解密的备份。')
+        with closing(sqlite3.connect(backup_uri(session), uri=True)) as con:
+            con.execute(f'SELECT username FROM {session_rows(con)} LIMIT 1').fetchone()
+    except (OSError, sqlite3.Error, ValueError) as error:
+        if problems is None:
+            if isinstance(error, ValueError):
+                raise
+            raise ValueError('备份数据库无法读取或格式不兼容。') from error
+        problems[str(session.relative_to(path))] = 'unreadable'
     return str(path)
+
+
+def desktop_backup_root(root):
+    """Only inspect one explicitly selected backup. Prefer a complete readable sibling."""
+    from .paths import is_link
+
+    def readable(file):
+        try:
+            if file.is_file() and not is_link(file):
+                with file.open('rb') as stream:
+                    return stream.read(16) == b'SQLite format 3\x00'
+        except OSError:
+            return False
+
+    partial = None
+    for db in (root, root/'decrypted', root/'db_storage'):
+        session, messages = db/'session'/'session.db', db/'message'
+        if not messages.is_dir() or any(is_link(p) for p in (db, messages, session.parent, session) if p.exists() or p.is_symlink()):
+            continue
+        if not messages.resolve().is_relative_to(root) or not session.resolve().is_relative_to(root):
+            continue
+        if readable(session):
+            return db
+        if partial is None and any(message_db_name(p.name) and readable(p) for p in messages.iterdir()):
+            partial = db
+    if partial is not None:
+        return partial
+    raise ValueError('未找到可读取的 4.x 备份。请选择包含已解密消息库的备份目录。')
