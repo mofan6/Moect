@@ -80,7 +80,7 @@ def embedded_links(message, body, readable_text):
     return list(zip(offsets, paths, strict=True))
 
 
-def write_sqlite_session(path, session, records, readable_text, progress, cancel):
+def write_sqlite_session(path, session, records, readable_text, progress, cancel, *, partial_notice=''):
     """A separate database per worker keeps SQLite writes independent."""
     username = session['username']
     table = message_table(username)
@@ -88,6 +88,9 @@ def write_sqlite_session(path, session, records, readable_text, progress, cancel
     links = None
     with closing(sqlite3.connect(path)) as db, db, ExitStack() as files:
         db.executescript(SCHEMA + f'CREATE TABLE {table} ({MESSAGE_COLUMNS});')
+        if partial_notice:
+            db.execute('CREATE TABLE moect_metadata(partial INTEGER NOT NULL, notice TEXT NOT NULL)')
+            db.execute('INSERT INTO moect_metadata VALUES (1, ?)', (partial_notice,))
         db.execute('INSERT INTO contact VALUES (?, ?)', (username, session['display']))
         senders = {}
         talker_id = db.execute('INSERT INTO Name2Id VALUES (?)', (username,)).lastrowid
@@ -149,6 +152,8 @@ def merge_sqlite_exports(folder, records, cancel):
             db.execute('ATTACH DATABASE ? AS fragment', (source.as_uri() + '?mode=ro',))
             try:
                 with db:
+                    if record.get('partial'):
+                        db.execute('CREATE TABLE IF NOT EXISTS main.moect_metadata AS SELECT * FROM fragment.moect_metadata')
                     db.execute('INSERT OR IGNORE INTO main.contact SELECT * FROM fragment.contact')
                     db.execute('INSERT INTO main.SessionTable SELECT * FROM fragment.SessionTable')
                     db.execute('INSERT OR IGNORE INTO main.Name2Id SELECT user_name FROM fragment.Name2Id')

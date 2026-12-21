@@ -26,8 +26,9 @@ let page=0,reading=false,generation=0,total=0,chunkQueue=Promise.resolve(),selec
 const size=80,$=s=>document.querySelector(s),chunkCache=new Map();
 const unfiltered={q:'',start:null,end:null,labels:[]},localPath=MoectMedia.localPath;
 const pager=MoectArchive.mountPager({pageSize:size,label:'聊天记录分页',onPage:goPage});
-$('#title').textContent=manifest.name;document.title=manifest.name+' · 聊天记录';
-$('#meta').textContent=(manifest.demo?'演示数据 · ':'')+manifest.count+' 条消息 · '+manifest.exported_at+' · Moect';
+const partialLabel=manifest.partial?'部分记录（来源数据不完整） · ':'';
+$('#title').textContent=manifest.name;document.title=partialLabel+manifest.name+' · 聊天记录';
+$('#meta').textContent=partialLabel+(manifest.demo?'演示数据 · ':'')+manifest.count+' 条消息 · '+manifest.exported_at+' · Moect';
 MoectArchive.mountHeader();
 if(manifest.notice){const note=document.createElement('p');note.className='archive-note';note.textContent=manifest.notice;$('#header-content').append(note)}
 if(manifest.downloads){const box=document.createElement('div');box.className='downloads';for(const [key,label] of [['json','导出 JSON'],['txt','导出文本']]){const a=anchor(box,manifest.downloads[key],label,true);if(a){a.className='download';a.download=manifest.name+'.'+key}}$('#header-content').append(box)}

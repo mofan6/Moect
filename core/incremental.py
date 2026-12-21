@@ -235,7 +235,7 @@ class ArchiveUpdate:
         groups = dict(self.info.get('groups', {}))
         stamps = dict(self.info.get('stamps', {}))
         groups[self.group], stamps[self.group] = fingerprint(out, cancel)
-        return dict(owner=self.account, source=self.source.checkpoint(), groups=groups, stamps=stamps)
+        return dict(owner=self.account, source=self.source.checkpoint(), groups=groups, stamps=stamps, nested_gaps=True)
 
     def finish_document(self, out, result, cancel):
         from .exporting import time_span
