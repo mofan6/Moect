@@ -70,6 +70,25 @@ def add_account(root, account, label, *, attachments=False):
                             audio.writeframes(bytes(960))
 
 
+class MacBuildTests(unittest.TestCase):
+    def test_only_native_interpreters_can_build(self):
+        from scripts import build_macos as build
+        for arch, shell, translated, accepted in (
+            ('arm64', 'arm64', b'0', True), ('x86_64', 'x86_64', b'', True),
+            ('x86_64', 'arm64', b'0', False), ('x86_64', 'x86_64', b'1', False),
+            ('arm64', 'x86_64', b'0', False), ('i386', 'i386', b'0', False),
+        ):
+            with (self.subTest(arch=arch, shell=shell, translated=translated),
+                  patch.object(build, 'ARCH', arch), patch.object(sys, 'platform', 'darwin'),
+                  patch.object(build.platform, 'mac_ver', return_value=('14.0', (), '')),
+                  patch.dict(build.os.environ, ARCHFLAGS='-arch ' + shell),
+                  patch.object(build.subprocess, 'check_output', return_value=translated)):
+                if accepted:
+                    build.check_platform()
+                else:
+                    self.assertRaises(SystemExit, build.check_platform)
+
+
 class MacUpdateTests(unittest.TestCase):
     @patch('core.online.VERSION', '1.4.2')
     @patch('core.online.urllib.request.build_opener')

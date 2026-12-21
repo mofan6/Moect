@@ -1,6 +1,7 @@
-"""Build and exercise a native Apple Silicon bundle from the local checkout."""
+"""Build and exercise a native bundle (arm64 or x86_64) from the local checkout."""
 import argparse
 import json
+import os
 import platform
 import plistlib
 import subprocess
@@ -15,6 +16,7 @@ from core.version import TUTORIAL_REVISION, VERSION  # noqa: E402
 
 BUNDLE_ID = 'io.github.mofan6.moect'
 RESOURCES = ('ui-qce', 'ui', 'THIRD_PARTY_LICENSES', 'LICENSE')
+ARCH = platform.machine()
 
 
 class PageAssets(HTMLParser):
@@ -27,6 +29,17 @@ class PageAssets(HTMLParser):
             url = dict(attrs).get('src' if tag == 'script' else 'href')
             if url:
                 self.files.append(url)
+
+
+def check_platform():
+    if sys.platform != 'darwin' or ARCH not in ('arm64', 'x86_64') or int(platform.mac_ver()[0].split('.')[0]) < 14:
+        raise SystemExit('请在 macOS 14 或更高版本的 Apple Silicon 或 Intel Mac 上运行。')
+    # A native shell can still select an Intel Python or reuse a mismatched venv.
+    flags = os.environ.get('ARCHFLAGS')
+    translated = ARCH == 'x86_64' and subprocess.check_output(
+        ['/usr/sbin/sysctl', '-in', 'sysctl.proc_translated']).strip() == b'1'
+    if translated or (flags and flags.split() != ['-arch', ARCH]):
+        raise SystemExit('Python 架构与本机不符。请使用原生 Python 3.11，移走旧的 .venv-mac 后重新构建。')
 
 
 def check_input():
@@ -55,7 +68,7 @@ def run(*args, timeout=900, **kwargs):
 def bundle(staging):
     out = staging/'dist'
     command = [sys.executable, '-m', 'PyInstaller', '--noconfirm', '--windowed', '--onedir',
-               '--name', 'Moect', '--target-arch', 'arm64', '--osx-bundle-identifier', BUNDLE_ID,
+               '--name', 'Moect', '--target-arch', ARCH, '--osx-bundle-identifier', BUNDLE_ID,
                '--icon', str(ROOT/'scripts/icon.ico'), '--workpath', staging/'work', '--specpath', staging,
                '--distpath', out, '--hidden-import', 'webview.platforms.cocoa',
                '--collect-data', 'webview', '--collect-all', 'imageio_ffmpeg',
@@ -83,6 +96,7 @@ def bundle(staging):
 
 def verify(app, folder):
     program = app/'Contents/MacOS/Moect'
+    run('/usr/bin/lipo', program, '-verify_arch', ARCH)
     profile = folder/'state'
     profile.mkdir()
     (profile/'config.json').write_text(json.dumps({
@@ -112,17 +126,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--check-input', action='store_true')
     args = parser.parse_args()
+    if sys.platform == 'darwin' or not args.check_input:
+        check_platform()
     check_input()
     output = ROOT/'dist'
     dest = output/'Moect.app'
-    name = f'Moect-{VERSION}-macOS-arm64.zip'
+    name = f'Moect-{VERSION}-macOS-{ARCH}.zip'
     if dest.exists() or (output/name).exists():
         raise FileExistsError(f'请先移走 dist 中的 Moect.app 和 {name}。')
     if args.check_input:
         print(f'Moect {VERSION} · 已检查 Mac 构建输入文件。')
         return
-    if sys.platform != 'darwin' or platform.machine() != 'arm64' or int(platform.mac_ver()[0].split('.')[0]) < 14:
-        raise SystemExit('请在 macOS 14 或更高版本的 Apple Silicon Mac 上使用原生 arm64 Python 运行。')
     run(sys.executable, '-m', 'unittest', 'tests.test_macos', 'tests.test_mcp_server')
     output.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output, prefix='mac-build-') as stage:

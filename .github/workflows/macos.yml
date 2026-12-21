@@ -1,21 +1,32 @@
-name: Apple Silicon build
+name: macOS build
 on:
   push:
     branches: [macos]
 permissions:
   contents: read
 concurrency:
-  group: macos-arm64
+  group: macos-build
   cancel-in-progress: false
 jobs:
   build:
-    runs-on: macos-15
-    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            python: arm64
+            artifact: Moect-AppleSilicon
+          - runner: macos-15-intel
+            arch: x86_64
+            python: x64
+            artifact: Moect-Intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     env:
       PYTHONUTF8: '1'
       PYTHONUNBUFFERED: '1'
-      ARCHFLAGS: '-arch arm64'
-      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      TARGET_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -23,27 +34,30 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-          architecture: arm64
-      - name: Check Apple Silicon environment
+          architecture: ${{ matrix.python }}
+      - name: Check native build environment
         run: |
           sw_vers
           uname -m
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = "$TARGET_ARCH"
           python3.11 -VV
           bash -n Build-Mac.command
+      - name: Prepare Intel build dependencies
+        if: matrix.arch == 'x86_64'
+        run: |
+          cargo --version
+          brew list --versions openssl@3 || brew install openssl@3
       - name: Test, build, sign and run Moect
         run: bash Build-Mac.command
       - name: Check the application extracted from the archive
         run: |
-          archive=(dist/Moect-*-macOS-arm64.zip)
+          archive=(dist/Moect-*-macOS-"$TARGET_ARCH".zip)
           test "${#archive[@]}" -eq 1
           test "$(stat -f%z "${archive[0]}")" -lt 230000000
           shasum -a 256 "${archive[0]}"
           folder="$RUNNER_TEMP/Moect unpacked"
           ditto -x -k "${archive[0]}" "$folder"
           codesign --verify --strict --deep "$folder/Moect.app"
-          program="$folder/Moect.app/Contents/MacOS/Moect"
-          lipo "$program" -verify_arch arm64
           .venv-mac/bin/python - "$folder/Moect.app" "$RUNNER_TEMP" <<'PY'
           from pathlib import Path
           import sys, tempfile
@@ -54,8 +68,8 @@ jobs:
       - name: Save verified build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Moect-AppleSilicon
-          path: dist/Moect-*-macOS-arm64.zip
+          name: ${{ matrix.artifact }}
+          path: dist/Moect-*-macOS-${{ matrix.arch }}.zip
           retention-days: 3
           compression-level: 0
           if-no-files-found: error
