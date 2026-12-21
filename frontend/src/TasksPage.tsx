@@ -48,7 +48,7 @@ export function TasksPage({tasks,onAction,onDelete,onChanged,onIncremental}:Prop
         <div className="flex items-center gap-1.5" aria-label="任务分类">{categories.map(([id,label])=><Button key={id} size="sm" variant={category===id?'default':'ghost'} className="rounded-full" aria-pressed={category===id} onClick={()=>{setCategory(id);setPage(0);setSelected(new Set())}}>{label}</Button>)}</div>
         <div className="flex gap-2">
           {!multiple&&(category==='all'||category==='sessions')&&
-            <Button size="sm" variant="outline" className="rounded-full" title="选择已有的 HTML 会话归档文件夹，补充新增消息" onClick={event=>onIncremental(event)}>
+            <Button size="sm" variant="outline" className="rounded-full" title="选择 HTML、JSON 或 JSONL 会话归档文件夹，补充更早或最新的消息" onClick={event=>onIncremental(event)}>
               <FolderSearch className="w-3.5 h-3.5 mr-1.5"/>增量
             </Button>}
           <Button size="sm" variant="outline" className="rounded-full" disabled={pending||(!multiple&&!canSelect)} onClick={()=>{setMultiple(!multiple);setSelected(new Set())}}>

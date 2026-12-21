@@ -77,7 +77,7 @@ class IncrementalExportTests(unittest.TestCase):
 
     def test_other_formats_content_filters_and_zip_are_ineligible(self):
         self.service.library = sqlite_fixture(self.root/'others')
-        for options in ({'format':'json'}, {'query':'message'}, {'kind':'image'},
+        for options in ({'format':'txt'}, {'query':'message'}, {'kind':'image'},
                         {'archiveZip':True}):
             with self.subTest(options=options):
                 task = self.export(**options)

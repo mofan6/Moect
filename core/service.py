@@ -901,7 +901,7 @@ class Service:
             if folder is None:
                 task = next((t for t in self.config['tasks'] if t['id'] == job_id), None)
                 if not task or not task.get('incremental'):
-                    raise ValueError('请选择可增量更新的 HTML 归档。')
+                    raise ValueError('请选择可增量更新的 HTML、JSON 或 JSONL 归档。')
                 folder = self.task_file(job_id).parent
             epoch = self._library_epoch
             token = uuid.uuid4().hex
@@ -938,7 +938,7 @@ class Service:
             selected = incremental.selected(plan, direction)
             if not selected:
                 raise ValueError('当前快照在所选范围内没有新增消息。')
-            entry, batch = plan['path'], plan['batch']
+            entry, batch, fmt = plan['entry'], plan['batch'], plan['format']
             added = sum(row[direction] for row in selected)
             repaired = sum(len(row['repairs']) for row in selected)
             if not added and (direction != 'both' or not repaired):
@@ -948,7 +948,7 @@ class Service:
                              total=row[direction], repair_total=len(row['repairs']))
                         for row in selected]
             details = dict(session_progress=children) if batch else dict(session=selected[0]['manifest']['session'])
-            job = self._new_job('export', title, format='html', session_total=len(selected),
+            job = self._new_job('export', title, format=fmt, session_total=len(selected),
                                 folder=str(entry.parent), session_scope=plan['account'], **details)
 
         def check():
@@ -970,7 +970,7 @@ class Service:
                 child = children[index]
                 self._update(child, status='running')
                 session = dict(display=previous['name'], username=previous['session'])
-                options = dict(previous['export_options'], format='html', _theme=previous['theme'], kind='all', query='')
+                options = dict(previous['export_options'], format=fmt, _theme=previous['theme'], kind='all', query='')
                 mode = direction if row[direction] else 'repair'
                 if mode in ('before', 'repair') and 'end' in previous['filters']:
                     options['end'] = previous['filters']['end']
@@ -998,18 +998,18 @@ class Service:
                         percent = 8 + 80*(written+completed_media)//(added+repaired)
                         self._update(job, count=written, progress=min(88, percent), detail=detail)
 
-                tracker = incremental.HtmlUpdate(plan['account'], previous, mode, row['before'], row=row,
+                tracker = incremental.ArchiveUpdate(plan['account'], previous, mode, row['before'], row=row,
                                                  progress=lambda n: progress(None, n, repairing=True))
                 folder = Path(temp)/str(index)
                 folder.mkdir()
                 with closing(self.archive(library, identity_from=identities)) as archive:
                     result = export_session(archive, session, options, folder, self.assets, lambda _: check(), check,
-                                            scan_progress=progress, batch=batch, batch_media=media, html_update=tracker)
+                                            scan_progress=progress, batch=batch, batch_media=media, update=tracker)
                 if tracker.source.checkpoint() != row['source'].checkpoint(mode) or result['count'] != row[direction]:
                     raise ValueError(incremental.STALE)
                 row['manifest'] = tracker.manifest
                 self._update(child, status='completed')
-                return row, Path(result['path']).parent, tracker.group
+                return row, folder/'data', tracker.group
 
             with tempfile.TemporaryDirectory(dir=entry.parent, prefix='.moect-', ignore_cleanup_errors=True) as temp:
                 if len(selected) > 1:
@@ -1026,8 +1026,8 @@ class Service:
                 for view in views:
                     summary.update(view['resource_summary'])
                 count = sum(view['count'] for view in views)
-                first, last = time_span(chunk for view in views for chunk in view['chunks'])
-                result = dict(path=str(entry), format='html', count=count, resource_summary=dict(summary),
+                first, last = time_span(chunk for view in views for chunk in view.get('chunks', (view,)))
+                result = dict(path=str(entry), format=fmt, count=count, resource_summary=dict(summary),
                               name=title, start_time=first, end_time=last)
                 sizes = folder_sizes(entry.parent, check)
                 incremental.recheck(plan, check)
@@ -1180,7 +1180,7 @@ class Service:
 
                         record = export_session(archive, session, options, child, self.assets, lambda _: check(), check,
                                                 status=resource_status, scan_progress=scan_progress, batch=batch,
-                                                batch_media=batch_media, html_update=incremental.HtmlUpdate(account) if account else None)
+                                                batch_media=batch_media, update=incremental.ArchiveUpdate(account) if account else None)
                     return index, record
                 except (ValueError, sqlite3.Error):
                     if not batch:

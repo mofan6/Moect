@@ -1,17 +1,19 @@
-"""Extend HTML archives without rewriting existing message chunks or media."""
+"""Extend conversation archives without re-exporting existing attachments."""
 
 import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import tempfile
 import uuid
 from collections import Counter
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 from pathlib import Path
 from urllib.parse import quote
 
+from . import incremental_json as documents
 from .export_options import export_preferences, is_system_message
 from .incremental_source import SourceCheck, valid_time
 from .incremental_media import may_have_gaps, watch_history
@@ -34,7 +36,7 @@ def owner(library):
 
 def eligible(options, packaging):
     return (not packaging.get('zip') and not options.get('demo')
-            and options.get('format') == 'html' and options.get('kind', 'all') == 'all'
+            and options.get('format') in ('html', *documents.FORMATS) and options.get('kind', 'all') == 'all'
             and not options.get('query', '').strip())
 
 
@@ -46,7 +48,7 @@ def locate(folder):
     folder = folder.resolve()
     entry = folder/'index.html'
     if not entry.is_file() or is_link(entry):
-        raise ValueError('请选择 HTML 会话或批量归档文件夹。')
+        raise ValueError('请选择 HTML、JSON 或 JSONL 会话或批量归档文件夹。')
     # Only follow a redirect emitted by export_index to an immediate child.
     # Long escaped titles can push the redirect beyond the first 8 KiB.
     header = index_bytes(entry)
@@ -66,6 +68,10 @@ def index_bytes(path):
 
 
 def checked_index(row):
+    if row.get('digest'):
+        if _stamp(row['path']) != row['file_stamp']:
+            raise ValueError(STALE)
+        return
     raw = index_bytes(row['path'])
     if hashlib.sha256(raw).digest() != row['checksum']:
         raise ValueError(STALE)
@@ -79,18 +85,23 @@ def read_index(raw):
     elif tail != hashlib.sha256(page).hexdigest().encode() + b' -->':
         raise ValueError(DAMAGED)
     if b'const manifest=' not in page:
-        raise ValueError('请选择 Moect 导出的 HTML 会话或批量归档文件夹。')
+        raise ValueError('请选择 Moect 导出的 HTML、JSON 或 JSONL 会话归档文件夹。')
     try:
         manifest = json.JSONDecoder().raw_decode(page.split(b'const manifest=', 1)[1].decode('utf8'))[0]
+    except (ValueError, RecursionError):
+        raise ValueError(DAMAGED) from None
+    return validate(manifest, bool(marker), 'html')
+
+
+def validate(manifest, marker, fmt):
+    try:
         if (manifest['application'] != APP_NAME or not isinstance(manifest['session'], str)
                 or not isinstance(manifest['filters'].get('query',''), str)
                 or not isinstance(manifest['resource_summary'], dict) or 'theme' not in manifest
                 or any(type(n) is not int or n < 0 for n in manifest['resource_summary'].values())
-                or not isinstance(manifest['chunks'], list)
                 or not isinstance(manifest['name'], str) or not isinstance(manifest['exported_at'], str)
                 or export_preferences(manifest['export_options']) != manifest['export_options']
                 or type(manifest['count']) is not int or manifest['count'] < 0
-                or sum(c['count'] for c in manifest['chunks']) != manifest['count']
                 or any(not valid_time(v) for k,v in manifest['filters'].items() if k in ('start','end'))
                 or bool(marker) != ('incremental' in manifest)):
             raise ValueError(DAMAGED)
@@ -102,8 +113,15 @@ def read_index(raw):
                     or not isinstance(groups, dict) or '' not in groups
                     or any(k and not GROUP.fullmatch(k) for k in groups)):
                 raise ValueError(DAMAGED)
+        if fmt == 'html':
+            if (not isinstance(manifest['chunks'], list)
+                    or sum(c['count'] for c in manifest['chunks']) != manifest['count']):
+                raise ValueError(DAMAGED)
+        elif ('chunks' in manifest or any(t is not None and not valid_time(t)
+                                         for t in (manifest['start_time'], manifest['end_time']))):
+            raise ValueError(DAMAGED)
         files = set()
-        for chunk in manifest['chunks']:
+        for chunk in manifest.get('chunks', ()):
             group, slash, name = chunk['file'].rpartition('/')
             if (group not in groups or bool(group) != bool(slash) or not re.fullmatch(r'c[0-9]{6,}\.js', name)
                     or chunk['file'] in files or type(chunk.get('gaps', False)) is not bool
@@ -114,14 +132,14 @@ def read_index(raw):
         raise ValueError(DAMAGED) from None
     if manifest.get('partial'):
         raise ValueError('这份归档来自不完整的快照，请用完整快照重新导出后再增量更新。')
-    if not eligible(dict(manifest['filters'], format='html', demo=manifest.get('demo', True)), {}):
+    if not eligible(dict(manifest['filters'], format=fmt, demo=manifest.get('demo', True)), {}):
         raise ValueError('演示归档、按关键词或消息类型筛选的归档不支持增量更新。')
     return manifest
 
 
 def _files(folder, cancel, base=''):
     """Walk only immutable data. Uncommitted generations cannot affect the active view."""
-    if is_link(folder):
+    if is_link(folder) or (not base and not os.path.isdir(folder)):
         raise ValueError(DAMAGED)
     with os.scandir(folder) as items:
         for item in sorted(items, key=lambda f: f.name):
@@ -165,10 +183,21 @@ def fingerprint(folder, cancel, *, content=True, filenames=None):
     return data.hexdigest(), stamp.hexdigest()
 
 
+def assets(path):
+    return path.parent if path.name == 'index.html' else path.parent/(path.stem + '_assets')
+
+
+def _stamp(path):
+    if is_link(path) or path.resolve() != path or not path.is_file():
+        raise ValueError(DAMAGED)
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
+
+
 def verify(path, groups, cancel, content=True):
     stamps = {}
     for group, checksum in groups.items():
-        data, stamps[group] = fingerprint(path.parent/group, cancel, content=content)
+        data, stamps[group] = fingerprint(assets(path)/group, cancel, content=content)
         if checksum != (data if content else stamps[group]):
             raise ValueError(DAMAGED if content else STALE)
     return stamps
@@ -178,9 +207,13 @@ def recheck(plan, cancel):
     # Check the original generations of every child, including the unselected side.
     for row in plan['rows']:
         verify(row['path'], row['stamps'], cancel, False)
+        if row.get('digest'):
+            checked_index(row)
+            if documents.digest(row['path'], cancel) != row['digest']:
+                raise ValueError(STALE)
 
 
-class HtmlUpdate:
+class ArchiveUpdate:
     def __init__(self, account, previous=None, direction='both', before=0, *, row=None, progress=None):
         self.previous = previous or {}
         self.repairs = row['repairs'] if row else None
@@ -192,6 +225,23 @@ class HtmlUpdate:
         self.source = SourceCheck.from_manifest(previous, direction) if previous else SourceCheck()
         self.group = 'update-' + uuid.uuid4().hex if previous else ''
         self.prefix = self.group + '/' if self.group else ''
+        self.patches = {}
+        if self.path and self.path.suffix != '.html':
+            self.prefix = assets(self.path).name + '/' + self.prefix
+
+    def _checkpoint(self, out, cancel):
+        groups = dict(self.info.get('groups', {}))
+        stamps = dict(self.info.get('stamps', {}))
+        groups[self.group], stamps[self.group] = fingerprint(out, cancel)
+        return dict(owner=self.account, source=self.source.checkpoint(), groups=groups, stamps=stamps)
+
+    def finish_document(self, out, result, cancel):
+        from .exporting import time_span
+        first, last = time_span((self.previous, result))
+        summary = Counter(self.previous.get('resource_summary', {}))
+        summary.update(result['resource_summary'])
+        self.manifest = dict(self.document, resource_summary=dict(summary),
+                             start_time=first, end_time=last, incremental=self._checkpoint(out, cancel))
 
     def finish(self, out, template, manifest, faces, cancel):
         # Only a new generation's assets are written, never a file used by the old page.
@@ -220,11 +270,7 @@ class HtmlUpdate:
         if report.is_file() and report.stat().st_size:
             reports.append([manifest['exported_at'], self.prefix + report.name])
         manifest['reports'] = reports
-        groups = dict(self.info.get('groups', {}))
-        stamps = dict(self.info.get('stamps', {}))
-        groups[self.group], stamps[self.group] = fingerprint(out, cancel)
-        manifest['incremental'] = dict(owner=self.account, source=self.source.checkpoint(),
-                                       groups=groups, stamps=stamps, faces=faces)
+        manifest['incremental'] = dict(self._checkpoint(out, cancel), faces=faces)
         config = json.dumps(manifest, ensure_ascii=False).replace('<', '\\u003c')
         page = template.replace('__MANIFEST__', config).encode('utf8')
         with (out/'index.html').open('xb') as entry:
@@ -234,8 +280,13 @@ class HtmlUpdate:
         self.manifest = manifest
 
 
-def inspect_session(path, raw, account, archive, cancel, batch_media=None):
-    manifest = read_index(raw)
+def inspect_session(path, raw, account, archive, cancel, batch_media=None, document=None):
+    if document:
+        count, saved = document
+        stamp = _stamp(path)
+        manifest = validate(documents.read_view(path, count, saved, cancel), saved is not None, path.suffix[1:])
+    else:
+        manifest = read_index(raw)
     username = manifest['session']
     legacy = 'incremental' not in manifest
     if not account or (not legacy and account != manifest['incremental']['owner']):
@@ -245,12 +296,14 @@ def inspect_session(path, raw, account, archive, cancel, batch_media=None):
     if legacy:
         from .incremental_legacy import upgrade
         filenames = set()
-        digest, stamp = fingerprint(path.parent, cancel, filenames=filenames)
+        digest, asset_stamp = fingerprint(assets(path), cancel, filenames=filenames)
+        if document:
+            filenames = {assets(path).name + '/' + name for name in filenames}
         checkpoint = upgrade(path, manifest, archive, cancel, filenames)
         manifest['incremental'] = dict(owner=account, source=checkpoint, groups={'':digest})
         if (path.parent/'resource-report.jsonl').is_file():
             manifest['reports'] = [[manifest['exported_at'], 'resource-report.jsonl']]
-        stamps = {'':stamp}
+        stamps = {'':asset_stamp}
     info = manifest['incremental']
     source = SourceCheck.from_manifest(manifest)
     # Unfiltered previews only need new row counts, not rendered text or attachment metadata.
@@ -265,19 +318,22 @@ def inspect_session(path, raw, account, archive, cancel, batch_media=None):
             repairs = stack.enter_context(watch_history(source, path, manifest, store))
         counts = Counter(source.is_before for msg in messages if include_system or not is_system_message(msg))
     before, after = counts[True], counts[False]
-    row = dict(path=path, manifest=manifest, checksum=hashlib.sha256(raw).digest(),
-               before=before, after=after, both=before+after, repairs=repairs)
+    row = dict(path=path, manifest=manifest, before=before, after=after, both=before+after, repairs=repairs)
+    if document:
+        row.update(digest=manifest['digest'], file_stamp=stamp)
+    else:
+        row['checksum'] = hashlib.sha256(raw).digest()
     if not legacy:
         if not row['both'] and not repairs and info.get('stamps'):
             # A moved archive may have different file metadata but identical content.
-            stamps = {g: fingerprint(path.parent/g, cancel, content=False)[1] for g in info['groups']}
+            stamps = {g: fingerprint(assets(path)/g, cancel, content=False)[1] for g in info['groups']}
             if stamps == info['stamps']:
                 return dict(row, stamps=stamps)
         stamps = verify(path, info['groups'], cancel)
     info['stamps'] = row['stamps'] = stamps
     if not row['both'] and not repairs:
         return row
-    if not isinstance(info.get('faces'), dict):
+    if not document and not isinstance(info.get('faces'), dict):
         # Older viewers used the latest generation's script for their entire face catalog.
         group = next(reversed(info['groups']))
         faces = path.parent/group/'builtin-faces.js'
@@ -301,34 +357,40 @@ def inspect(path, library, archive, cancel):
     raw = index_bytes(path)
     account = owner(library)
     batch = '<title>聊天记录归档</title>'.encode() in raw and b'<li><a href="' in raw
-    if batch:
+    docs = {}
+    if batch and (documents.MARK in raw or documents.LINK.search(raw)):
+        entries, batch = documents.directory(path, raw)
+        docs = {p:(count, state) for p, count, state in entries}
+        paths = list(docs)
+    elif batch:
         children = {quote(d.name).encode(): d for d in path.parent.iterdir() if not is_link(d) and d.is_dir()}
         names = [link[2] for link in LINK.finditer(raw)]
         if (not names or len(names) != len(set(names)) or len(names) != raw.count(b'<li><a href="')
                 or any(name not in children for name in names)):
             raise ValueError('请选取完整的 HTML 批量归档，确认会话文件夹没有被移动或改名。')
         paths = [children[name]/'index.html' for name in names]
-        if archive.session_ids is None:
-            archive.session_ids = frozenset(s['username'] for s in archive.data.sessions())
     else:
         if b'href="../index.html"' in raw:
             raise ValueError('这是批量归档中的一个会话，请选择上一级批量归档文件夹。')
         paths = [path]
+    if batch and archive.session_ids is None:
+        archive.session_ids = frozenset(s['username'] for s in archive.data.sessions())
     rows = []
     with ExitStack() as stack:
         shared = BatchMediaIndex(stack.enter_context(tempfile.TemporaryDirectory(prefix='moect-check-'))) if batch else None
         for entry in paths:
             cancel()
             try:
-                rows.append(inspect_session(entry, index_bytes(entry) if batch else raw, account, archive, cancel, shared))
+                content = None if docs else index_bytes(entry) if batch else raw
+                rows.append(inspect_session(entry, content, account, archive, cancel, shared, docs.get(entry)))
             except ValueError as exc:
                 if batch:
                     raise ValueError(f'{entry.parent.name} · {exc}') from exc
                 raise
     if len({r['manifest']['session'] for r in rows}) != len(rows):
         raise ValueError(DAMAGED)
-    checksum = hashlib.sha256(raw).digest() if batch else rows[0]['checksum']
-    return dict(path=path, checksum=checksum, rows=rows, batch=batch, account=account)
+    return dict(path=path, checksum=hashlib.sha256(raw).digest(), rows=rows, batch=batch, account=account,
+                format=paths[0].suffix[1:], entry=path if batch else paths[0])
 
 
 def selected(plan, direction):
@@ -357,7 +419,9 @@ def publish(plan, changes):
     """Commit each viewer atomically and the batch directory last. Roll back on errors."""
     entry = plan['path']
     # Use a stable file shared by all writers, including batches changing different sessions.
-    guard = plan['rows'][0]['path'].parent/'builtin-faces.js'
+    document = plan['format'] in documents.FORMATS
+    directory = plan['batch'] or document
+    guard = assets(plan['rows'][0]['path']) / ('resource-report.jsonl' if document else 'builtin-faces.js')
     if is_link(guard) or not guard.is_file():
         raise ValueError(DAMAGED)
     with guard.open('rb') as lock:
@@ -374,41 +438,61 @@ def publish(plan, changes):
         raw = checked_index(plan)
         staged = {row['path']:(out, group) for row, out, group in changes}
         size_delta = 0
+        backups = []
         with ExitStack() as rollback:
             for row in plan['rows']:
                 current = row['path']
-                old = checked_index(row) if plan['batch'] else raw
+                old = checked_index(row) if directory else raw
                 if current not in staged:
                     continue
                 out, group = staged[current]
-                target = current.parent/group
-                size_delta -= len(old)
+                target = assets(current)/group
+                size_delta -= row['file_stamp'][0] if document else len(old)
                 if os.path.lexists(target):
                     raise ValueError(STALE)
-                page = out.parent/'publish.html'
-                backup = out.parent/'previous.html'
-                if plan['batch']:
-                    backup.write_bytes(old)
-                (out/'index.html').rename(page)
+                # Keep the original beside this generation until the directory commits.
+                # Even a failed rollback must survive automatic staging cleanup.
+                backup = out/('.moect-previous' + current.suffix)
+                if document:
+                    page = out.parent/current.name
+                    try:
+                        os.link(current, backup)
+                    except OSError:
+                        shutil.copyfile(current, backup)
+                else:
+                    page = out.parent/'publish.html'
+                    if directory:
+                        backup.write_bytes(old)
+                    (out/'index.html').rename(page)
                 out.rename(target)
                 try:
                     os.replace(page, current)
                 except BaseException:
                     target.rename(out)
                     raise
-                if plan['batch']:
-                    rollback.callback(_restore, backup, current, target, out)
-            if plan['batch']:
-                counts = {quote(r['path'].parent.name).encode(): str(r['manifest']['count']).encode()
-                          for r in plan['rows']}
-                directory = changes[0][1].parent/'directory.html'
-                updated = LINK.sub(lambda m:m[1] + counts[m[2]] + m[3], raw)
-                size_delta += directory.write_bytes(updated) - len(raw)
-                os.replace(directory, entry)
+                if directory:
+                    backups.append(target/backup.name)
+                    rollback.callback(_restore, target/backup.name, current, target, out)
+            if directory:
+                if document:
+                    updated = documents.updated_directory(raw, plan['rows'])
+                else:
+                    counts = {quote(r['path'].parent.name).encode(): str(r['manifest']['count']).encode()
+                              for r in plan['rows']}
+                    updated = LINK.sub(lambda m:m[1] + counts[m[2]] + m[3], raw)
+                index = changes[0][1].parent/'directory.html'
+                size_delta += index.write_bytes(updated) - len(raw)
+                os.replace(index, entry)
             rollback.pop_all()
+        for backup in backups:
+            with suppress(OSError):
+                backup.unlink()
         return size_delta
 
 
 def _restore(backup, current, target, out):
-    os.replace(backup, current)
+    try:
+        os.replace(backup, current)
+    except OSError as exc:
+        raise ValueError(f'归档被占用，未能自动还原。原文件已保存在会话归档的 {target.name}/{backup.name}。') from exc
     target.rename(out)
