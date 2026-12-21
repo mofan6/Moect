@@ -1,6 +1,6 @@
 # Moect 2.0.1 · Mac 本地备份预览版
 
-适用于 macOS 14 或更高版本的 M 系列 Mac。如需直接使用，从 [发布页](https://github.com/mofan6/Moect/releases/tag/v2.0.1) 下载 `Moect-2.0.1-macOS-arm64.zip`，解压后将 `Moect.app` 拖入「应用程序」。窗口左下角可检查新版本，再前往 GitHub 下载。应用使用临时签名，未经过 Apple 公证。
+适用于 macOS 14 或更高版本的 Mac（Apple Silicon 与 Intel）。Apple Silicon 可直接从 [发布页](https://github.com/mofan6/Moect/releases/tag/v2.0.1) 下载 `Moect-2.0.1-macOS-arm64.zip`；Intel Mac 可按「第一次在 Mac 上构建」从源码构建（产物为 `Moect-2.0.1-macOS-x86_64.zip`）。解压后将 `Moect.app` 拖入「应用程序」。窗口左下角可检查新版本，再前往 GitHub 下载。应用使用临时签名，未经过 Apple 公证。
 
 ## 能打开什么
 
@@ -15,14 +15,14 @@ Mac 版暂时不能直接连接正在运行的微信，也不支持加密的 iPh
 ## 第一次在 Mac 上构建
 
 1. 在 Mac 上解压源码包，放到可写的本地目录。不要在备份文件夹里构建。
-2. 安装原生支持 Apple Silicon 的 Python 3.11。可用 [Python 官方 macOS universal2 安装包](https://www.python.org/downloads/release/python-3119/)。如果使用官方安装包，按安装提示完成证书配置。
+2. 安装与本机原生架构匹配的 Python 3.11（Apple Silicon 为 arm64，Intel 为 x86_64）。可用 [Python 官方 macOS universal2 安装包](https://www.python.org/downloads/release/python-3119/)。如果使用官方安装包，按安装提示完成证书配置。
 3. 打开「终端」，运行 `xcode-select --install`，等命令行工具装好。已经装过就跳过。
 4. 双击源码文件夹里的 **Build-Mac.command**。脚本会联网安装所需的 Python 依赖。已附带编译好的前端，无需安装 Node.js。
 5. 脚本会先用临时样本跑测试，再构建应用、检查本地签名、媒体转换、ZIP、窗口和 MCP。过程中会短暂打开演示窗口，自动预览和导出两段虚构会话，请等它自动关闭。通过后访达会打开 `dist` 文件夹。
 
 如果解压工具没有保留执行权限，可以在终端输入 `cd `，把解压后的源码文件夹拖进终端，按回车，再运行 `bash Build-Mac.command`。
 
-构建成功后，使用 `dist/Moect.app`。同目录下的 `Moect-2.0.1-macOS-arm64.zip` 是应用压缩包。再次构建前请先移走这两个文件。此工具使用本机临时签名，未使用 Developer ID，也未经过 Apple 公证。请勿作为已公证的安装包分发。
+构建成功后，使用 `dist/Moect.app`。同目录下的 `Moect-2.0.1-macOS-arm64.zip`（Intel Mac 上为 `Moect-2.0.1-macOS-x86_64.zip`）是应用压缩包。再次构建前请先移走这两个文件。此工具使用本机临时签名，未使用 Developer ID，也未经过 Apple 公证。请勿作为已公证的安装包分发。
 
 ## 打开资料并导出
 

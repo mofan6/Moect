@@ -5,6 +5,8 @@ zstandard==0.25.0
 pyinstaller==6.22.3
 pywebview==6.1
 certifi==2026.11.20; sys_platform == "darwin"
+# cryptography 49+ 不再发布 macOS x86_64 wheel：Intel Mac 固定到最后一个带 universal2 wheel 的版本（Intel 适配补丁）。
+cryptography==48.0.1; sys_platform == "darwin" and platform_machine == "x86_64"
 pythonnet==3.2.1; sys_platform == "win32"
 imageio-ffmpeg==0.6.0
 Pillow==12.0.0

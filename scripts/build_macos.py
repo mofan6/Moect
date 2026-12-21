@@ -1,4 +1,4 @@
-"""Build and exercise a native Apple Silicon bundle from the local checkout."""
+"""Build and exercise a native bundle (arm64 or x86_64) from the local checkout."""
 import argparse
 import json
 import platform
@@ -15,6 +15,8 @@ from core.version import TUTORIAL_REVISION, VERSION  # noqa: E402
 
 BUNDLE_ID = 'io.github.mofan6.moect'
 RESOURCES = ('ui-qce', 'ui', 'THIRD_PARTY_LICENSES', 'LICENSE')
+# 本机构建目标架构：Apple Silicon 为 arm64，Intel 为 x86_64（Intel 适配补丁）。
+ARCH = platform.machine()
 
 
 class PageAssets(HTMLParser):
@@ -55,7 +57,7 @@ def run(*args, timeout=900, **kwargs):
 def bundle(staging):
     out = staging/'dist'
     command = [sys.executable, '-m', 'PyInstaller', '--noconfirm', '--windowed', '--onedir',
-               '--name', 'Moect', '--target-arch', 'arm64', '--osx-bundle-identifier', BUNDLE_ID,
+               '--name', 'Moect', '--target-arch', ARCH, '--osx-bundle-identifier', BUNDLE_ID,
                '--icon', str(ROOT/'scripts/icon.ico'), '--workpath', staging/'work', '--specpath', staging,
                '--distpath', out, '--hidden-import', 'webview.platforms.cocoa',
                '--collect-data', 'webview', '--collect-all', 'imageio_ffmpeg',
@@ -115,14 +117,14 @@ def main():
     check_input()
     output = ROOT/'dist'
     dest = output/'Moect.app'
-    name = f'Moect-{VERSION}-macOS-arm64.zip'
+    name = f'Moect-{VERSION}-macOS-{ARCH}.zip'
     if dest.exists() or (output/name).exists():
         raise FileExistsError(f'请先移走 dist 中的 Moect.app 和 {name}。')
     if args.check_input:
         print(f'Moect {VERSION} · 已检查 Mac 构建输入文件。')
         return
-    if sys.platform != 'darwin' or platform.machine() != 'arm64' or int(platform.mac_ver()[0].split('.')[0]) < 14:
-        raise SystemExit('请在 macOS 14 或更高版本的 Apple Silicon Mac 上使用原生 arm64 Python 运行。')
+    if sys.platform != 'darwin' or ARCH not in ('arm64', 'x86_64') or int(platform.mac_ver()[0].split('.')[0]) < 14:
+        raise SystemExit('请在 macOS 14 或更高版本的 Mac（Apple Silicon arm64 或 Intel x86_64）上使用原生架构的 Python 运行。')
     run(sys.executable, '-m', 'unittest', 'tests.test_macos', 'tests.test_mcp_server')
     output.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output, prefix='mac-build-') as stage:
