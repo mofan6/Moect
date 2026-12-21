@@ -1,0 +1,28 @@
+Moect 2.0.1 for Linux x86_64
+
+CPython 3.12.16, python-build-standalone 20261215
+https://github.com/astral-sh/python-build-standalone/releases/tag/20261215
+Python license: runtime/lib/python3.12/LICENSE.txt
+
+Qt 6.12.0, PySide6, Shiboken and Qt WebEngine are dynamically linked.
+https://download.qt.io/official_releases/qt/6.12/
+https://pypi.org/project/PySide6/6.12.0/
+Qt and Chromium notices and licenses are distributed with this package.
+The Python packages in dependencies.txt are from https://pypi.org/.
+Their license files are included in runtime/lib/python3.12/site-packages
+and THIRD_PARTY_LICENSES. Pilk 0.2.4 was compiled from its PyPI source.
+FFmpeg binaries are provided by imageio-ffmpeg 0.6.0 for Linux x86_64.
+https://github.com/imageio/imageio-ffmpeg
+https://ffmpeg.org/releases/
+
+Additional X11 client libraries are taken from Debian 12.
+Sources and copyright details: https://sources.debian.org/ and
+THIRD_PARTY_LICENSES/x11/ in the downloadable application.
+libxcb-cursor0
+libxcb-image0
+libxcb-icccm4
+libxcb-util1
+libxcb-keysyms1
+libxcb-render-util0
+libxkbfile1
+libxtst6
