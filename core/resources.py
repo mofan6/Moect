@@ -434,6 +434,13 @@ class ResourceStore:
         name=Path(source).stem+ext if extension else Path(source).name
         return {'kind':category,'path':dest.relative_to(self.out).as_posix(),'name':name,'status':status,'role':role}
 
+    def preserve_attachment(self, source):
+        # A retained file is already counted in the archive's resource summary.
+        token = hashlib.sha256(str(source).encode()).hexdigest()[:24]
+        relative = 'preserved/' + token + source.suffix
+        self._save_attachment(source, self.out/relative, None)
+        return relative
+
     def _save_attachment(self, source, dest, blob):
         if self.probe:
             if blob is None:
@@ -638,6 +645,15 @@ class ResourceStore:
         if not self.preferences['include_system_messages'] and is_system_message(reference):return None
         reference=self.enrich(reference,depth=depth+1)
         return {k:reference.get(k) for k in ('server_id','sender','sender_wxid','time_str','text','kind','extra','avatar','resources','resource_status','resource_notice','forward')}
+
+    def forward_record(self, msg):
+        # Keep child positions identical for first export and subsequent repairs.
+        record = dict(msg.get('forward') or build_forward(self.data, msg))
+        if self.skipped != set(RESOURCE_TYPES):
+            self._index_forward_media()
+        if not self.preferences['include_system_messages']:
+            record['messages'] = [m for m in record['messages'] if not is_system_message(m)]
+        return record
 
     def _forward_avatar(self,msg):
         url=msg.get('avatar_url') or ''
@@ -862,9 +878,8 @@ class ResourceStore:
                         or is_system_message({'type':normalize_local_type(fallback.get('type'))})):
                     msg['extra'].pop('reply',None)
         if kind=='chatrecord' and depth<6:
-            record=dict(msg.get('forward') or build_forward(self.data,msg))
-            if not skip_all:self._index_forward_media()
-            children=[child for child in record.get('messages',[]) if self.preferences['include_system_messages'] or not is_system_message(child)]
+            record=self.forward_record(msg)
+            children=record['messages']
             available=max(0,self.forward_remaining)
             if len(children)>available:
                 children=children[:available];record.update(truncated=True,notice='转发与引用的展开消息数达到处理上限，已保留可读取内容。')

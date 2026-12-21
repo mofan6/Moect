@@ -8,7 +8,7 @@ from contextlib import closing
 from itertools import chain, islice
 from urllib.parse import quote, unquote
 
-from .incremental_media import gap
+from .incremental_media import apply_patches, gap
 from .json_records import layout, iter_records
 from .streaming import json_line
 
@@ -152,9 +152,7 @@ def write_document(path, meta, records, update, progress, cancel):
                 with closing(iter_records(update.path, old_count, cancel)) as history:
                     for pos, row in enumerate(history):
                         if pos in update.patches:
-                            row.pop('resource_status', None)
-                            row.pop('resource_notice', None)
-                            row.update(update.patches[pos])
+                            apply_patches(row, update.patches[pos])
                         emit(row)
             elif old_count:
                 _, offset, remaining = layout(update.path, old_count)
