@@ -15,6 +15,7 @@ from itertools import chain, islice
 
 from .account_assets import StickerCatalog,MomentsCatalog,HASH,moment_selection,moment_preview
 from .avatars import image_type
+from .media_preview import cached_media_file, cached_thumbnail, image_response, jpeg_thumbnail
 from .exporting import safe_name,clean
 from .resources import ResourceStore, IMAGE_VARIANT, best_images, thumbnail_candidate
 from .sticker_cache import StickerCache
@@ -360,8 +361,8 @@ class MomentResources:
                 if not isinstance(resource,dict) or resource.get('kind') not in ('image','video') or not isinstance(resource.get('path'),str):
                     continue
                 try:
-                    source=(self.cache/resource['path']).resolve()
-                    if not source.is_relative_to(self.cache) or not source.is_file():continue
+                    source=cached_media_file(self.cache,resource['path'])
+                    if not source:continue
                     if cached.get('status')=='thumbnail' or resource.get('role')=='thumbnail':
                         if allow_thumbnail and resource['kind']=='image':thumbnails.append(source)
                         continue
@@ -377,7 +378,8 @@ class MomentResources:
                         else:
                             media=media_type(stream.read(16))
                             if not media or not media[1].startswith('video/'):continue
-                    result=store._copy(source,kind,blob,extension=source.suffix)
+                    extension='.'+image_type(blob)[0] if kind=='image' else source.suffix
+                    result=store._copy(source,kind,blob,extension=extension)
                 except (OSError,ValueError):
                     continue
                 if result:
@@ -418,8 +420,6 @@ def _local_moment_resolver(resources, library, images, *, index_seconds, max_ima
 def local_moments_previews(archive,library,posts):
     """Read local media only. No WeChat UI, process scan or network request."""
     if not posts:return []
-    import io
-    from PIL import Image
     previews=[];legacy_cache=Path(library['root']).parent/'moments-thumbnails';deadline=time.monotonic()+6
     cache_root=getattr(archive.data,'cache_root',None)
     cache=Path(cache_root)/'previews' if cache_root else legacy_cache
@@ -440,23 +440,19 @@ def local_moments_previews(archive,library,posts):
                     target=cache/('moments-'+token+'.jpg') if cache_root else legacy
                     blob=None
                     for source in dict.fromkeys((target,legacy)):
-                        try:
-                            with source.open('rb') as stream:
-                                value=stream.read(128*1024+1)
-                            if len(value)<=128*1024 and value.startswith(b'\xff\xd8\xff') and value.endswith(b'\xff\xd9'):
-                                blob=value
-                                break
-                        except OSError:
-                            continue
+                        blob=cached_thumbnail(source,220)
+                        if blob:break
                     try:
                         if blob is None and time.monotonic()<deadline:
                             result=resolver.resolve(media,True,False)
                             item['media_status'].append(result['status'])
                             for resource in result['resources']:
                                 if resource['kind']!='image':continue
-                                with Image.open(Path(temporary)/resource['path']) as image:
-                                    image.seek(0);image.thumbnail((220,220));output=io.BytesIO();image.convert('RGB').save(output,format='JPEG',quality=72)
-                                blob=output.getvalue();cache.mkdir(parents=True,exist_ok=True);atomic_write_bytes(target,blob);break
+                                blob=jpeg_thumbnail(Path(temporary),resource['path'],220,72)
+                                if not blob:continue
+                                cache.mkdir(parents=True,exist_ok=True)
+                                atomic_write_bytes(target,blob)
+                                break
                     except (OSError,ValueError):pass
                     if blob:
                         item['thumbnails'].append('data:image/jpeg;base64,'+base64.b64encode(blob).decode())
@@ -468,7 +464,6 @@ def local_moments_previews(archive,library,posts):
 
 def local_moment_image(archive, library, payload, cancel):
     """Resolve the selected thumbnail's matching full-size source from this snapshot."""
-    from .media_preview import image_response
     index, key = payload.get('index'), payload.get('key')
     if type(index) is not int or not 0<=index<9 or not isinstance(key,str) or len(key)!=64:
         raise ValueError('朋友圈图片定位无效。')
@@ -505,11 +500,14 @@ def local_moment_image(archive, library, payload, cancel):
                 cancel()
                 if resource['kind'] != 'image':
                     continue
-                path = (folder/resource['path']).resolve()
-                if not path.is_relative_to(folder) or not path.is_file():
+                path = cached_media_file(folder, resource['path'])
+                if not path:
                     continue
-                with path.open('rb') as stream:
-                    blob = stream.read(limit+1)
+                try:
+                    with path.open('rb') as stream:
+                        blob = stream.read(limit+1)
+                except OSError:
+                    continue
                 if len(blob)>limit:
                     return {'notice': '原图较大，当前显示缩略图。可导出后查看原图。'}
                 return image_response(blob,max_dimension=2560)

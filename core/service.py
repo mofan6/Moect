@@ -1593,8 +1593,7 @@ class Service:
     def favorite_preview(self,payload):
         from .favorites import FavoriteCatalog,FavoriteResources
         from .resources import ResourceStore
-        from PIL import Image
-        import io
+        from .media_preview import jpeg_thumbnail
         identity=payload.get('id')
         if not isinstance(identity,str) or not identity.isdigit():raise ValueError('收藏选择无效')
         with self.lock:
@@ -1623,11 +1622,13 @@ class Service:
                     if block['kind']=='image' and remaining:
                         remaining-=1;resolver.resolve(block)
                         for resource in block['resources']:
+                            name=resource.pop('path',None)
                             if resource['kind']!='image':continue
-                            with Image.open(Path(tmp)/resource['path']) as image:
-                                image.thumbnail((640,640));output=io.BytesIO();image.convert('RGB').save(output,format='JPEG',quality=82)
-                            resource['url']='data:image/jpeg;base64,'+base64.b64encode(output.getvalue()).decode()
-                            resource.pop('path',None)
+                            blob=jpeg_thumbnail(Path(tmp),name,640,82)
+                            if blob:
+                                resource['url']='data:image/jpeg;base64,'+base64.b64encode(blob).decode()
+                        if not any(r.get('url') for r in block['resources']):
+                            item['preview_notice']='部分图片暂时无法预览。'
                     for child in block.get('children',[]):preview(child)
                 try:
                     try:
