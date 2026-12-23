@@ -264,6 +264,25 @@ class MacBackupTests(unittest.TestCase):
         self.assertFalse(tools.get_tool('index_status').fn()['indexed'])
         self.assertFalse(search('red')['items'])
 
+    def test_finder_annual_reports_and_html(self):
+        add_account(self.backup, 'a'*32, 'red')
+        self.select()
+        self.service.settings(dict(annual_enabled=True))
+        scope = self.service.state()['session_scope']
+        options = self.service.call('annual_options', dict(scope=scope))
+        self.assertEqual(options['years'], [2023])
+        self.assertEqual([f['username'] for f in options['friends']], ['friend'])
+        for mode, total in [('personal', 8), ('pair', 4)]:
+            with self.subTest(mode=mode):
+                report = self.service.call('annual_report', dict(
+                    scope=scope, mode=mode, year=2023, session='friend' if mode == 'pair' else None))
+                self.assertEqual((report['total'], report['sent'], report['received']),
+                                 (total, total // 4, total * 3 // 4))
+                saved = self.service.call('annual_export', dict(scope=scope, reportId=report['reportId']))
+                html = (self.root/'out'/saved['name']).read_text(encoding='utf-8')
+                self.assertIn(f'"total":{total}', html)
+                self.assertNotIn('iphone:' + 'a'*32, html)
+
     def test_finder_readonly_and_attachments(self):
         add_account(self.backup, 'a'*32, 'red')
         before = {p: p.read_bytes() for p in self.backup.rglob('*') if p.is_file()}

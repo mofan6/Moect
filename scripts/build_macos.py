@@ -54,6 +54,10 @@ def check_input():
                  'ui/favorites.html', 'mcp_server.py', *('ui-qce/'+s for s in assets.files)]:
         if not (ROOT/path).exists():
             raise FileNotFoundError(path)
+    for name in ('report.js', 'report.css'):
+        source = ROOT/'frontend/src/annual'/name
+        if (page.parent/'annual'/name).read_text(encoding='utf8') != source.read_text(encoding='utf8'):
+            raise ValueError(f'年报模板 {name} 与源码不一致，请重新构建前端。')
     if json.loads((ROOT/'frontend/package.json').read_text(encoding='utf8'))['version'] != VERSION:
         raise ValueError('前端与主程序版本不一致。')
     scripts = ''.join((page.parent/name).read_text(encoding='utf8') for name in assets.files if name.endswith('.js'))

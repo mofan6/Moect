@@ -1,9 +1,9 @@
-import {useEffect,useRef,useState,type ReactNode} from 'react'
+import {useRef,useState,type ReactNode} from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import {AnimatePresence,motion,useReducedMotion} from 'framer-motion'
 import {ArrowLeft,ArrowRight,Check,CheckCircle2,Download,FileText,FolderOpen,Images,Info,MessageCircle,RefreshCw} from 'lucide-react'
 import {WindowControls,WindowDragRegion} from '@/components/ui/window-controls'
-import {BrowseIllustration,RefreshIllustration,ResourceButtonGuide} from './AssetTutorial'
+import {prepareTutorial,BrowseIllustration,RefreshIllustration,ResourceButtonGuide} from './AssetTutorial'
 import {isMac} from './native'
 import './app-tutorial.css'
 
@@ -71,13 +71,12 @@ function Scene({page}:{page:number}){
   </MockFrame>
 }
 
-export function AppTutorial({open,onClose}:{open:boolean;onClose:()=>void}){
+export function AppTutorial({onClose}:{onClose:()=>void}){
   const [page,setPage]=useState(0),[direction,setDirection]=useState(1)
   const title=useRef<HTMLHeadingElement>(null),reduced=useReducedMotion(),current=pages[page]
-  useEffect(()=>{if(open){setPage(0);setDirection(1);title.current?.focus()}},[open])
   const go=(next:number)=>{if(next<0||next>=pages.length)return;setDirection(next>page?1:-1);setPage(next)}
-  return <Dialog.Root open={open} onOpenChange={next=>{if(!next)onClose()}}><Dialog.Portal>
-    <Dialog.Content className="app-onboarding" aria-describedby="onboarding-copy" onPointerDownOutside={event=>event.preventDefault()} onInteractOutside={event=>event.preventDefault()} onOpenAutoFocus={event=>{event.preventDefault();title.current?.focus()}}>
+  return <Dialog.Root open onOpenChange={next=>{if(!next)onClose()}}><Dialog.Portal>
+    <Dialog.Content ref={prepareTutorial} className="app-onboarding" aria-describedby="onboarding-copy" onPointerDownOutside={event=>event.preventDefault()} onInteractOutside={event=>event.preventDefault()} onOpenAutoFocus={event=>{event.preventDefault();title.current?.focus({preventScroll:true})}}>
       <header className="onboarding-topbar"><span className="onboarding-brand"><img src="./icon.svg" alt=""/>Moect <small>使用教程</small></span><WindowDragRegion/><WindowControls/></header>
       <main className="onboarding-stage"><AnimatePresence initial={false} mode="wait" custom={direction}>
         <motion.div key={page} className="onboarding-slide" custom={direction} onAnimationComplete={()=>title.current?.focus({preventScroll:true})}

@@ -320,6 +320,8 @@ class OnlineChannel:
         return self.status()
 
     def _require_idle(self):
+        if self.service.plugins.operation:
+            raise ValueError('请等待插件操作完成后再更新。')
         if (self.service._maintenance or self.service._cache_readers
                 or any(t['status'] in ('queued','running') for t in self.service.config['tasks'])):
             raise ValueError('请等待当前任务结束、预览加载完成后再更新。')

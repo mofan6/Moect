@@ -1,4 +1,5 @@
 import {useRef,useState,type MouseEvent} from 'react'
+import {SegmentedControl} from '@/components/ui/segmented-control'
 import {Button} from '@/components/ui/button'
 import {Dialog,DialogContent,DialogDescription,DialogTitle,useDialogTriggerShape} from '@/components/ui/dialog'
 import {Loader} from '@/components/ui/loader'
@@ -73,15 +74,13 @@ export function useIncrementalExport(connected:boolean,onQueued:()=>void){
               {choice?.added?(choice.direction==='before'?'补更早的 ':'新增 ')+choice.added.toLocaleString()+' 条':'暂无新增消息'}
             </span>}
           </div>
-          {canChoose&&<div role="group" aria-label="补充范围" className="grid grid-cols-3 gap-1 rounded-2xl bg-black/[0.04] p-1 dark:bg-white/[0.06]">
-            {preview.choices.map(option=>
-              <button key={option.direction} type="button" aria-pressed={option===choice} disabled={submitting}
-                className="rounded-xl px-1 py-2 text-[13px] text-foreground/80 transition-colors hover:text-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm dark:aria-pressed:bg-white/15"
-                onClick={()=>setResult({...preview,selected:option})}>
-                <span className="block font-medium">{labels[option.direction]}</span>
-                <span className="block text-xs tabular-nums">{option.added.toLocaleString()} 条</span>
-              </button>)}
-          </div>}
+          {canChoose&&choice&&<SegmentedControl label="补充范围" className="incremental w-full"
+            value={choice.direction} disabled={submitting}
+            onChange={direction=>setResult({...preview,selected:preview.choices.find(c=>c.direction===direction)})}
+            options={preview.choices.map(option=>({value:option.direction,label:<>
+              <span>{labels[option.direction]}</span>
+              <span className="text-xs font-normal tabular-nums">{option.added.toLocaleString()} 条</span>
+            </>}))}/>}
           {!!choice?.repaired&&<p className="text-xs text-foreground/80">本机找到 {choice.repaired.toLocaleString()} 个可补齐的附件，更新时会一并补上。</p>}
           {choice?.legacy&&<p className="text-[13px] leading-relaxed text-amber-800 dark:text-amber-200">这是旧版归档，请确认账号和会话内容无误。更新时会一并升级归档。</p>}
           {choice?.remote&&<p className="text-xs text-foreground/80">沿用上次设置，允许联网补充新增消息的资源。</p>}

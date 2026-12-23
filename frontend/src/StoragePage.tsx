@@ -116,7 +116,7 @@ export function StoragePage({
                 {root.current ? "当前位置" : "旧位置剩余缓存"}{" "}
                 {formatBytes(root.bytes)}
               </span>
-              <div className="break-all text-[11px]">{root.path}</div><p className="text-[11px]">快照 {formatBytes(root.categories?.archives||0)} · 媒体缓存 {formatBytes(root.categories?.["media-cache"]||0)} · 头像 {formatBytes(root.categories?.["avatar-cache"]||0)} · 预览 {formatBytes(root.categories?.previews||0)}{root.categories?.["mcp-cache"] > 0 && <> · MCP 索引与查询 {formatBytes(root.categories["mcp-cache"])}</>}</p>
+              <div className="break-all text-[11px]">{root.path}</div><p className="text-[11px]">快照 {formatBytes(root.categories?.archives||0)} · 媒体缓存 {formatBytes(root.categories?.["media-cache"]||0)} · 头像 {formatBytes(root.categories?.["avatar-cache"]||0)} · 预览 {formatBytes(root.categories?.previews||0)}{root.categories?.["mcp-cache"] > 0 && <> · MCP 索引与查询 {formatBytes(root.categories["mcp-cache"])}</>}{root.categories?.["transcript-cache"] > 0 && <> · 语音转写 {formatBytes(root.categories["transcript-cache"])}</>}</p>
             </div>
           ))}
         </div>
@@ -177,7 +177,7 @@ export function StoragePage({
           <div className="space-y-2">
             <DialogTitle>清理过期缓存</DialogTitle>
             <DialogDescription className="text-sm leading-relaxed">
-              将清理过期快照、MCP 索引与查询缓存等可重新生成的数据，以及旧位置中已确认迁移的副本。当前快照和导出文件会保留。
+              将清理过期快照、MCP 索引与查询缓存、语音转写缓存等可重新生成的数据，以及旧位置中已确认迁移的副本。当前快照和导出文件会保留。
             </DialogDescription>
           </div>
           <div className="mt-6 flex flex-wrap justify-end gap-2">

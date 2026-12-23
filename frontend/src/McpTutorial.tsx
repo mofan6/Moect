@@ -2,7 +2,7 @@ import {useEffect,useRef,useState} from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import {Copy} from 'lucide-react'
 import {Button} from '@/components/ui/button'
-import {TutorialTopBar} from './AssetTutorial'
+import {prepareTutorial,TutorialTopBar} from './AssetTutorial'
 import {call,isMac} from './native'
 
 const titleText='MCP接口教程'
@@ -42,7 +42,7 @@ function McpConfigExample(){
         </Button>
       </div>
     </div>
-    {config!==undefined&&<pre className="select-text overflow-x-auto whitespace-pre-wrap break-all px-4 py-3 text-xs leading-relaxed"><code>{json}</code></pre>}
+    <pre aria-hidden={config===undefined} className={'select-text overflow-x-auto whitespace-pre-wrap break-all px-4 py-3 text-xs leading-relaxed'+(config===undefined?' invisible':'')}><code>{json}</code></pre>
     {config===null&&<p className="px-4 pb-3 text-xs text-muted-foreground">未找到本机启动程序。使用示例时，把路径换成本机实际的程序路径。</p>}
   </div>
 }
@@ -53,7 +53,7 @@ export function McpTutorial({open,onOpenChange}:{open:boolean;onOpenChange:(open
   return <Dialog.Root open={open} onOpenChange={onOpenChange}>
     <Dialog.Trigger asChild><Button variant="outline" className="rounded-full">{titleText}</Button></Dialog.Trigger>
     <Dialog.Portal>
-      <Dialog.Content className="asset-tutorial" onOpenAutoFocus={event=>{event.preventDefault();title.current?.focus()}}>
+      <Dialog.Content ref={prepareTutorial} className="asset-tutorial" onOpenAutoFocus={event=>{event.preventDefault();title.current?.focus({preventScroll:true})}}>
         <TutorialTopBar label="使用帮助"/>
         <main className="tutorial-main">
           <div className="mx-auto max-w-[780px]">

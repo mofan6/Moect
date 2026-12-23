@@ -27,6 +27,7 @@ export interface PreviewChat {
   type: 'group' | 'friend'
   id: string
   scope?: string
+  initialFilter?: PreviewFilter
   name: string
 }
 
@@ -170,8 +171,9 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
       setSearchQuery("")
       setError(null)
       setHasNext(false)
-      setAppliedFilter({})
-      void fetchMessages(1, {})
+      const initial = chat.initialFilter ?? {}
+      setAppliedFilter(initial)
+      void fetchMessages(1, initial)
     }
     return ()=>{fetchGeneration.current++}
   }, [open, chat])

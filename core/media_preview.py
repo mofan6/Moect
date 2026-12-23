@@ -223,7 +223,7 @@ def preview(archive, library, payload, destination, cancel):
             candidates.append(cached)
         result = max(candidates, key=_quality, default=None)
         if not result:
-            notice = enriched.get('resource_notice') or '本机尚无可预览资源，请在微信打开后刷新，或导出查看。'
+            notice = enriched.get('resource_notice') or '当前备份中没有可预览的资源。'
             if sys.platform != 'darwin' and enriched.get('resource_status') == 'encrypted' and not retry:
                 notice = '图片已缓存，但尚无可用解密材料。请保持微信登录并打开一张图片，再点击“重试读取”获取。'
             return {'notice': notice}

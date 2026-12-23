@@ -137,7 +137,10 @@ def _replacement(row, found, prefix, summary):
         summary[status] -= 1
     for resource in found['resources']:
         resource['path'] = prefix + resource['path']
-    return {k:found[k] for k in ('resources', 'resource_notice') if k in found}
+    patch = {k:found[k] for k in ('resources', 'resource_notice') if k in found}
+    if found['kind'] == 'voice' and found['extra'].get('voice_transcript_source'):
+        patch.update(text=found['text'], extra=found['extra'])
+    return patch
 
 
 @contextmanager
@@ -205,8 +208,9 @@ def watch_history(source, path, view, store, *, expected=None, prefix='', progre
                 continue
             found = store.enrich(child, depth=len(trail), repair=True)
             if found:
-                main = found['resources'][0]
-                planned[target] = (main['path'], main.get('size'), found.get('_media_stamp'))
+                # Text-only voice repairs use the original audio stamp, with no exported file.
+                main = next(iter(found['resources']), {})
+                planned[target] = (main.get('path'), main.get('size'), found.get('_media_stamp'))
             if applying:
                 if not found or planned[target] != expected[target]:
                     raise ValueError(UNAVAILABLE)

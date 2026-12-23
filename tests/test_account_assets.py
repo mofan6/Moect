@@ -11,7 +11,7 @@ import unittest
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zstandard
 
 from Cryptodome.Cipher import AES
@@ -322,6 +322,13 @@ class AccountAssetTests(unittest.TestCase):
                 run(job,lambda:self.fail('Cancelled task started'))
             save.assert_not_called()
 
+    @staticmethod
+    def _synthetic_refresh(copy):
+        # The backup-only Mac distribution has no live Windows adapter.
+        source = Mock()
+        source.load_keys.return_value = {'sns/sns.db': {'enc_key': 'synthetic'}}
+        return patch.multiple('wx4', create=True, key=source, decrypt=Mock(decrypt_all=copy))
+
     def test_refresh_cancelled_by_logout_cannot_restore_library(self):
         service=Service(ASSETS,self.root/'refresh-state');service.library=service.config['library']=self.library
         # Match the service's private key-cache location without using real credentials.
@@ -331,7 +338,7 @@ class AccountAssetTests(unittest.TestCase):
             def decrypt(keys,source,destination,**kwargs):
                 path=Path(destination)/'sns/sns.db';path.parent.mkdir(parents=True);path.write_bytes(b'fixture')
                 service.logout();return {'ok':['sns/sns.db'],'failed':[]}
-            with patch('wx4.key.load_keys',return_value={'sns/sns.db':{'enc_key':'synthetic'}}),patch('wx4.decrypt.decrypt_all',side_effect=decrypt):
+            with self._synthetic_refresh(decrypt):
                 fn,*args=submit.call_args.args;fn(*args)
             self.assertIsNone(service.library);self.assertEqual(service.state()['tasks'][0]['status'],'cancelled')
             self.assertFalse(list(Path(self.library['root']).parent.glob('assets_*')))
@@ -347,7 +354,7 @@ class AccountAssetTests(unittest.TestCase):
             with closing(sqlite3.connect(path)) as con,con:con.execute('INSERT INTO SnsTimeLine VALUES (?,?,?,?)',(104,USER,'unsupported-own-cache',''))
             return {'ok':['sns/sns.db'],'failed':[]}
         try:
-            with patch('wx4.key.load_keys',return_value={'sns/sns.db':{'enc_key':'synthetic'}}),patch('wx4.decrypt.decrypt_all',side_effect=decrypt):
+            with self._synthetic_refresh(decrypt):
                 service.refresh_assets();service.pool.shutdown(wait=True)
             self.assertEqual(service.state()['tasks'][0]['status'],'completed')
             self.assertNotEqual(service.state()['library']['data_revision'],old_revision)

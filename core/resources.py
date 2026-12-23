@@ -4,6 +4,7 @@ The resource-index and structured-reply stages follow QCE's export pipeline;
 WeChat ChatName2Id/MessageResourceInfo and DAT decryption remain WeChat-specific.
 """
 import hashlib
+import html
 import os
 import re
 import sqlite3
@@ -51,6 +52,41 @@ def media_url(url):
         domains=('qpic.cn','qlogo.cn','weixin.qq.com','wxs.qq.com','wxapp.tc.qq.com','vweixinf.tc.qq.com','vweixin.tc.qq.com')
         return len(url)<=8192 and p.scheme in ('http','https') and not p.username and p.port in (None,80,443) and any(host==d or host.endswith('.'+d) for d in domains)
     except ValueError:return False
+
+
+def stream_media(url, stream, limit, cancel, *, direct=False):
+    """Limit streamed bodies and enforce the same URL policy on every redirect."""
+    if not media_url(url):
+        raise ValueError('Invalid media URL')
+
+    class Redirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not media_url(newurl):
+                raise ValueError('Invalid media redirect')
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    handlers = [Redirect()]
+    if direct:
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(url, headers={'User-Agent':'Mozilla/5.0','Accept':'*/*'})
+    deadline = time.monotonic() + 25
+    cancel()
+    with opener.open(req, timeout=4) as response:
+        length = 0
+        while True:
+            cancel()
+            if time.monotonic() > deadline:
+                raise TimeoutError()
+            chunk = response.read(65536)
+            if not chunk:
+                break
+            length += len(chunk)
+            if length > limit:
+                raise ValueError('Media size limit')
+            stream.write(chunk)
+    if not length:
+        raise ValueError('Empty media response')
 
 
 def quoted_identifier(value):return '"'+value.replace('"','""')+'"'
@@ -182,13 +218,36 @@ class BatchMediaIndex:
         return name+'.files'
 
 
+def voice_transcript_text(node):
+    if node is None:
+        return ''
+    return (node.get('transtext') or node.get('text') or node.findtext('transtext') or node.text or '').strip()
+
+
+def _voice_transcript(message):
+    """Only reuse an explicit transcript belonging to this voice record."""
+    raw = message.get('_resource_source') or message.get('content') or ''
+    if 'voicetrans' not in raw:
+        return ''
+    # Packed metadata can mix raw and escaped fragments. Decode only the escaped ones.
+    fragments = (r'<voicetrans\b[^<]{0,16384}/>|<voicetrans\b.{0,16384}?</voicetrans>'
+                 r'|&lt;voicetrans\b.{0,16384}?(?:/&gt;|&lt;/voicetrans&gt;)')
+    for part in re.finditer(fragments, raw, re.S):
+        node = _xml(part[0] if part[0].startswith('<') else html.unescape(part[0]))
+        if text := voice_transcript_text(node):
+            return text
+    return ''
+
+
 class ResourceStore:
-    def __init__(self,data,session,destination,cancel=lambda:None,status=None,options=None,preview=False, *, remote_media=True, batch_media=None, report=True, media_folder='resources', write=write_payload, probe=False):
+    def __init__(self,data,session,destination,cancel=lambda:None,status=None,options=None,preview=False, *, remote_media=True, batch_media=None, report=True, media_folder='resources', write=write_payload, probe=False, transcribe=None):
         self.data=data;self.session=session;self.out=Path(destination);self.cancel=cancel
         self.preview=preview;self.retry=False;self.sticker_decoder=None
         self.preview_flac = False
         self.probe = probe
         self.preferences=export_preferences(options or {})
+        self.voice_mode = None if preview else self.preferences.get('voice_transcription')
+        self.transcribe=transcribe
         self.remote_media = remote_media
         self.skipped=set(self.preferences['skip_resource_types'])
         self.avatars=AvatarStore.for_archive(data)
@@ -487,10 +546,6 @@ class ResourceStore:
         if self.preview or not self.remote_media:
             self.download_outcomes[identity]={'status':'not_cached'}
             return None
-        class Redirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self,req,fp,code,msg,headers,newurl):
-                if not media_url(newurl):raise ValueError('Invalid media redirect')
-                return super().redirect_request(req,fp,code,msg,headers,newurl)
         # A broken inherited proxy blocked both emoji downloads on this machine.
         # Retry the SAME allowlisted resource directly; never alter system proxy
         # settings or disable TLS verification. Remember a working transport.
@@ -499,22 +554,8 @@ class ResourceStore:
         for direct in transports:
             self.cancel();temp=path.with_name(path.name + '.' + uuid.uuid4().hex + '.part')
             try:
-                handlers=[Redirect()]
-                if direct:handlers.append(urllib.request.ProxyHandler({}))
-                opener=urllib.request.build_opener(*handlers)
-                req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0','Accept':'*/*'})
-                deadline=time.monotonic()+25
-                with opener.open(req,timeout=4) as response,open(temp,'wb') as stream:
-                    length=0
-                    while True:
-                        self.cancel()
-                        if time.monotonic()>deadline:raise TimeoutError()
-                        chunk=response.read(65536)
-                        if not chunk:break
-                        length+=len(chunk)
-                        if length>limit:raise ValueError('Media size limit')
-                        stream.write(chunk)
-                if not length:raise ValueError('Empty media response')
+                with open(temp,'wb') as stream:
+                    stream_media(url,stream,limit,self.cancel,direct=direct)
                 os.replace(temp,path);self.prefer_direct=direct
                 if len(self.download_outcomes)<2048:
                     self.download_outcomes[identity]={'status':'downloaded','transport':'direct' if direct else 'configured',
@@ -676,6 +717,51 @@ class ResourceStore:
         msg['resource_status']='skipped'
         msg['resource_notice']='已按导出设置跳过'+label+'，保留消息与已有元数据。'
 
+    def transcribe_voice(self, blob, wav):
+        if self.transcribe is None:
+            raise ValueError('请先安装并启用语音转文字插件。')
+        self.keys.progress('正在本地转写语音…')
+        text = self.transcribe(blob, wav).strip()
+        self.cancel()
+        return (text, 'local') if text else ('未识别到清晰语音', 'unrecognized')
+
+    def _voice(self, msg, resources, diagnostics, repair):
+        """Return True for a completed text-only record, which needs no attachment."""
+        text_only = self.voice_mode == 'text'
+        native = _voice_transcript(msg) if self.voice_mode else ''
+        if native:
+            msg['text'] = native
+            msg['extra']['voice_transcript_source'] = 'wechat'
+            if text_only:
+                return True
+        voice_id = msg.get('server_id')
+        if not voice_id or voice_id == '0':
+            voice_id = f"{msg.get('shard')}_{msg.get('local_id')}"
+        identity = 'voice_' + str(voice_id) + '.silk'
+        first = None
+        candidates = (self.data.voice_files(msg) if isinstance(self.data, FinderData)
+                      else self.data.voice_blobs(self.session, msg.get('server_id')))
+        for checked, blob in enumerate(candidates, 1):
+            self.cancel()
+            if checked == 1:
+                first = blob
+            diagnostics['candidates_checked'] = checked
+            wav = self.codec.audio(blob, Path(self.tmp.name)/'playback.wav')
+            if not wav:
+                continue
+            if repair:
+                msg['_media_stamp'] = hashlib.sha256(blob).digest()
+            if self.voice_mode and not native and not self.probe:
+                msg['text'], msg['extra']['voice_transcript_source'] = self.transcribe_voice(blob, wav)
+            if not text_only:
+                resources.append(self._copy(wav,'audio',extension='.wav',identity_source=identity))
+            return text_only
+        if first and not repair:
+            diagnostics['reason'] = self.codec.audio_reason
+            if not text_only:
+                resources.append(self._copy(identity,'original',first,'.silk',status='unsupported'))
+        return False
+
     def enrich(self,msg,depth=0,*,repair=False):
         self.cancel()
         if depth==0:self.forward_remaining=5000
@@ -719,27 +805,9 @@ class ResourceStore:
                     break
         audio_diagnostics={}
         if kind=='voice' and not skip:
-            candidates = (self.data.voice_files(msg) if isinstance(self.data, FinderData)
-                          else self.data.voice_blobs(self.session, msg.get('server_id')))
-            blob=next(candidates,None)
-            if blob:
-                voice_id = msg.get('server_id') or f"{msg.get('shard')}_{msg.get('local_id')}"
-                identity='voice_'+str(voice_id)+'.silk'
-                converted=None;checked=0
-                for checked,candidate in enumerate(chain((blob,),candidates),1):
-                    self.cancel()
-                    converted=self.codec.audio(candidate,Path(self.tmp.name)/'playback.wav')
-                    if converted:break
-                audio_diagnostics={'candidates_checked':checked}
-                if converted:
-                    if repair:msg['_media_stamp']=hashlib.sha256(candidate).digest()
-                    resources.append(self._copy(converted,'audio',extension='.wav',identity_source=identity))
-                else:
-                    if repair:return None
-                    audio_diagnostics['reason']=self.codec.audio_reason
-                    # A failed conversion is an unsupported original, rather
-                    # than an available audio resource that browsers cannot play.
-                    resources.append(self._copy(identity,'original',blob,'.silk',status='unsupported'))
+            if self._voice(msg, resources, audio_diagnostics, repair):
+                msg['resources'] = []
+                return msg
         oversized_preview = False
         unavailable = too_large = False
         if kind in ('image','emoji','video','file') and not skip and not any(r['role']=='main' for r in resources):
@@ -867,16 +935,19 @@ class ResourceStore:
             if oversized_preview and status=='missing':
                 msg['resource_notice']='这段音频较大，请导出 HTML 后在对话里播放。'
             if kind=='voice' and status=='missing':
-                msg['resource_notice']='当前快照没有这条语音的数据。请在电脑微信完整播放语音，再点击预览右下角“刷新”重新连接并整理。'
+                msg['resource_notice']='当前备份没有这条语音的数据。'
+                if audio_diagnostics.get('reason'):
+                    msg['_media_failure']=audio_diagnostics['reason']
+                    msg['resource_notice']='语音数据无法解码，未能转写。'
             if kind=='voice' and status=='unsupported':
                 reason=audio_diagnostics.get('reason')
                 msg['resource_notice']={
                     'invalid_audio_size':'语音数据为空或超过转换大小限制，已保留原始文件。',
-                    'invalid_silk_packets':'SILK 语音数据不完整或封装暂不支持，已保留原始文件。请在微信完整播放该条语音，刷新聊天快照后重新导出。',
+                    'invalid_silk_packets':'SILK 语音数据不完整或封装暂不支持，已保留原始文件。',
                     'silk_decoder_unavailable':'SILK 语音解码组件未能加载，已保留原始文件。',
                     'silk_decode_failed':'SILK 语音解码未成功，已保留原始文件。',
                 }.get(reason,'语音数据未能转换为可播放格式，已保留原始文件。')
-            if sys.platform == 'darwin' and status in ('missing', 'encrypted'):
+            if sys.platform == 'darwin' and kind != 'voice' and status in ('missing', 'encrypted'):
                 msg['resource_notice'] = ('备份中未找到可读的原文件，已保留消息。' if status == 'missing'
                                           else '备份中的附件仍处于加密状态，已保留原件。')
             elif status=='encrypted':

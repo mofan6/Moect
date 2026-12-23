@@ -167,8 +167,10 @@ class MomentsSelectionTests(unittest.TestCase):
         self.check_output(self.selection(first, excluded=[p['key'] for p in skip]), expected-{p['text'] for p in skip})
 
     def test_desktop_bridge_keeps_large_selection_lists_and_bounds_other_fields(self):
-        from edge_app import Api
+        with patch('sys.platform', 'darwin'):
+            from edge_app import Api
         api = Api(self.service)
+        self.assertIn('打开备份', api.invoke('refresh_assets')['error'])
         keys = [str(1000000+i) for i in range(10000)]
         with patch.object(self.service, 'call', return_value='queued') as submit:
             for selection in (dict(ids=keys,exclude_ids=[]),dict(ids=None,exclude_ids=keys)):

@@ -51,7 +51,7 @@ def open_asset_db(library,relative):
         return con
     except sqlite3.Error:
         if con is not None:con.close()
-        raise ValueError('资源数据库无法读取，请重新连接并整理微信。') from None
+        raise ValueError('资源数据库无法读取，请检查备份是否完整。') from None
 
 
 def tables(con):return {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -105,7 +105,7 @@ class StickerCatalog:
             for group in sorted(packages.values(),key=lambda row:(row['order'],row['id'])):
                 group['members'].sort(key=lambda row:(row['order'],row['md5']))
                 self.groups.append(group)
-        except sqlite3.Error:raise ValueError('表情数据库结构与当前适配不一致，请重新整理微信后重试。') from None
+        except sqlite3.Error:raise ValueError('表情数据库结构与当前适配不一致，请检查备份是否完整。') from None
         finally:con.close()
 
     def summary(self):
@@ -164,7 +164,7 @@ def moment_selection(payload,owner,contacts=None,allow_empty=False):
     scope=payload.get('scope','self')
     if not isinstance(scope,str) or scope not in ('self','timeline','account'):raise ValueError('朋友圈导出范围无效')
     if scope=='self':
-        if not owner:raise ValueError('无法确定当前账号 UID，请重新连接微信。')
+        if not owner:raise ValueError('无法确定当前账号 UID，请重新打开备份并填写账号 UID。')
         return {'scope':scope,'author_id':owner,'label':'我的朋友圈'}
     if scope=='timeline':return {'scope':scope,'author_id':'','label':'公共朋友圈'}
     value=payload.get('authorId','')
@@ -373,7 +373,7 @@ class MomentsCatalog:
             if not table:return
             columns={r[1].lower() for r in con.execute('PRAGMA table_info(SnsTimeLine)')}
             if not {'tid','user_name','content'}<=columns:raise ValueError('朋友圈数据库结构暂不受支持。')
-            if self.scope=='self' and not self.owner:raise ValueError('无法确定当前账号 UID，已停止朋友圈导出。请重新连接微信。')
+            if self.scope=='self' and not self.owner:raise ValueError('无法确定当前账号 UID，已停止朋友圈导出。请重新打开备份并填写账号 UID。')
             self.available=True
             if self.scope=='account' and not self.author_id:return
             target=self.owner if self.scope=='self' else self.author_id if self.scope=='account' else None
@@ -402,7 +402,7 @@ class MomentsCatalog:
                 post['_key']=key
                 if (start is not None and post['create_time']<start) or (end is not None and post['create_time']>end):continue
                 yield post
-        except sqlite3.Error:raise ValueError('朋友圈数据库无法读取，请重新整理微信后重试。') from None
+        except sqlite3.Error:raise ValueError('朋友圈数据库无法读取，请检查备份是否完整。') from None
         finally:con.close()
 
     def authors(self,name_of=lambda uid:uid):
@@ -412,7 +412,7 @@ class MomentsCatalog:
             if 'SnsTimeLine' not in tables(con):return []
             values=[text(row[0]) for row in con.execute("SELECT DISTINCT user_name FROM SnsTimeLine WHERE user_name IS NOT NULL AND user_name<>''")]
             return sorted([{'uid':uid,'name':name_of(uid) or uid} for uid in values],key=lambda row:(row['uid']!=self.owner,row['name'].casefold(),row['uid']))
-        except sqlite3.Error:raise ValueError('朋友圈账号列表无法读取，请刷新资源快照。') from None
+        except sqlite3.Error:raise ValueError('朋友圈账号列表无法读取，请检查备份是否完整。') from None
         finally:con.close()
 
     def summary(self,start=None,end=None,name_of=lambda uid:uid, *, render_previews=None, page=1, index=None):
@@ -444,4 +444,4 @@ class MomentsCatalog:
             previews = [moment_preview(post,name_of) for post in previews]
         return {'available':self.available,'count':len(keys),'unparsed':unparsed,'posts':previews,'scope':self.scope,
                 'authors':authors,'page':page,'pages':pages,
-                'notice':'读取本地已缓存的朋友圈。手动在微信浏览新内容后，点击刷新资源快照即可更新。'}
+                'notice':'仅显示当前备份中可读取的朋友圈。'}

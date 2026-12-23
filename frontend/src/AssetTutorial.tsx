@@ -10,6 +10,36 @@ import './asset-tutorial.css'
 type Kind='moments'|'stickers'|'favorites'|'app'
 const shownThisSession=new Set<Kind>()
 
+// Give the compositor a frame to paint the full-screen guide before its entrance starts.
+export function prepareTutorial(node:HTMLDivElement|null){
+  if(!node||matchMedia('(prefers-reduced-motion: reduce)').matches)return
+  node.dataset.preparing=''
+  requestAnimationFrame(async()=>{
+    if(!node.isConnected)return
+    await document.fonts.ready
+    // A cold WebView can queue frames before its first paint. Bound the wait
+    // for hosts without paint timing, and let the illustration layers settle.
+    const warmupFrames=node.querySelector('.tutorial-steps')?4:1
+    let frames=0
+    const start=()=>{
+      if(!node.isConnected)return
+      frames++
+      if(frames<warmupFrames||(frames<8&&!performance.getEntriesByType('paint').length)){
+        requestAnimationFrame(start)
+        return
+      }
+      delete node.dataset.preparing
+    }
+    requestAnimationFrame(start)
+  })
+}
+
+// Startup and first display must use the same answer, even after tutorial_seen is saved.
+let startupStatus:Promise<{seen:boolean}>|undefined
+export function appTutorialStatus(){
+  return startupStatus??=call('tutorial_status',{kind:'app'}).catch(()=>({seen:false}))
+}
+
 /** Read first; acknowledge only when shown, so a cancelled React mount loses nothing. */
 export function useAssetTutorial(kind:Kind,enabled=true){
   const [open,setOpen]=useState(false)
@@ -22,7 +52,7 @@ export function useAssetTutorial(kind:Kind,enabled=true){
       setChecked(true)
       if(!seen&&!shownThisSession.has(kind)){shownThisSession.add(kind);setOpen(true)}
     }
-    if(enabled&&!shownThisSession.has(kind))void call('tutorial_status',{kind})
+    if(enabled&&!shownThisSession.has(kind))void (kind==='app'?appTutorialStatus():call('tutorial_status',{kind}))
       .then(result=>showIfNeeded(result.seen===true)).catch(()=>showIfNeeded(false))
     return()=>{stopped=true}
   },[kind,enabled])
@@ -111,7 +141,7 @@ export function AssetTutorial({kind,open,onClose}:{kind:Exclude<Kind,'app'>;open
       setTimeout(()=>target.classList.remove('asset-tutorial-target'),2800)
     })
   }
-  return <Dialog.Root open={open} onOpenChange={next=>{if(!next)onClose()}}><Dialog.Portal><Dialog.Content className="asset-tutorial" aria-describedby="asset-tutorial-description" onPointerDownOutside={event=>event.preventDefault()} onInteractOutside={event=>event.preventDefault()} onOpenAutoFocus={event=>{event.preventDefault();title.current?.focus()}}>
+  return <Dialog.Root open={open} onOpenChange={next=>{if(!next)onClose()}}><Dialog.Portal><Dialog.Content ref={prepareTutorial} className="asset-tutorial" aria-describedby="asset-tutorial-description" onPointerDownOutside={event=>event.preventDefault()} onInteractOutside={event=>event.preventDefault()} onOpenAutoFocus={event=>{event.preventDefault();title.current?.focus({preventScroll:true})}}>
     <TutorialTopBar label={name+' · 新手教程'}/>
     <main className="tutorial-main"><div className="tutorial-hero"><Dialog.Title ref={title} tabIndex={-1}>{name}怎么导出？</Dialog.Title><Dialog.Description id="asset-tutorial-description">{sticker?'微信打开分类 → Moect 刷新 → 勾选分类导出。':favorite?'微信打开收藏 → Moect 刷新 → 勾选收藏导出。':'微信打开内容 → Moect 刷新 → 检查预览后导出。'}</Dialog.Description><span className="tutorial-hero-count">01 <i/> 02 <i/> 03</span></div>
       <div className="tutorial-steps">{steps.map(([title,copy],index)=><section className="tutorial-step" key={title}><div className="tutorial-step-number"><span>0{index+1}</span>{index===0?'在微信':index===1?'在 Moect':'保存到电脑'}</div>{index===0?<BrowseIllustration kind={kind}/>:index===1?<RefreshIllustration kind={kind}/>:<ExportIllustration kind={kind}/>}<h2>{title}</h2><p>{copy}</p>{index<2&&<FlowArrow/>}</section>)}</div>

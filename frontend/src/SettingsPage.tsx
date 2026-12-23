@@ -38,7 +38,7 @@ export function SettingsPage({state,changingAppearance,onTheme,onAccent,onAction
           </Button>
         </header>
         <div className="accent-grid">{state.accents?.map((item:any)=><button key={item.id} type="button" disabled={changingAppearance} onClick={()=>onAccent(item.id)} aria-pressed={state.accent===item.id} className="accent-choice">
-          <span className="accent-swatch" style={{backgroundColor:item.color}}>{state.accent===item.id&&<Check className="w-3.5 h-3.5"/>}</span><span>{item.name}</span>
+          <span className="accent-swatch" style={{backgroundColor:item.color}}>{state.accent===item.id&&<Check className="w-3.5 h-3.5"/>}</span><span className="truncate" title={item.name}>{item.name}</span>
         </button>)}</div>
       </section>
       <StoragePage state={state} onChanged={onStorageChanged} onError={onError}/>

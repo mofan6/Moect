@@ -4,6 +4,11 @@ import ctypes
 import json
 import os
 import sys
+
+if __name__ == '__main__' and getattr(sys, 'frozen', False):
+    from multiprocessing import freeze_support
+    freeze_support()
+
 from pathlib import Path
 import webview
 from core.service import Service, check_request_size
@@ -75,6 +80,13 @@ class Api:
                 elif action=='window_close':window.destroy()
                 elif action!='window_state':raise ValueError('不支持的窗口操作')
                 return {'result':{'maximized':self._frame.isMaximized()}}
+            if action == 'plugin_import':
+                if payload.get('kind') == 'folder':
+                    paths = window.create_file_dialog(webview.FileDialog.FOLDER)
+                else:
+                    paths = window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
+                                                      file_types=('Moect 插件 (*.zip)',))
+                return {'result': svc.plugins.import_path(paths[0]) if paths else {'cancelled': True}}
             if action in ('choose_archive','choose_output','choose_storage','choose_cache','choose_diagnostics','choose_incremental'):
                 folders=window.create_file_dialog(webview.FileDialog.FOLDER)
                 if not folders:return {'result':{'cancelled':True}}

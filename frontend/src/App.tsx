@@ -1,16 +1,19 @@
+import {BookOpen} from 'lucide-react'
+import {AnnualPage} from './AnnualPage'
 import {SettingsPage} from './SettingsPage'
+import {PluginsPage,notifyPluginChanges,pluginUpdate,voiceEnabled,type Plugin} from './PluginsPage'
 import {AboutPage} from './AboutPage'
 import {FavoritesPage} from './FavoritesPage'
 // Adapted from shuakami/qq-chat-exporter qce-v4-tool/app/page.tsx (GPL-3.0).
 // Layout/class names are preserved; only local backend bindings and supported
 // WeChat feature entries replace the QQ/NapCat-specific ones.
 import {useState,useEffect,useCallback,useRef,useMemo} from 'react'
-import type {MouseEvent,SyntheticEvent} from 'react'
+import type {MouseEvent,ReactNode,SyntheticEvent} from 'react'
 import {revealTheme} from './themeReveal'
 import {ThemeToggleIcon} from './ThemeToggleIcon'
 import './theme-toggle.css'
-import {motion,AnimatePresence} from 'framer-motion'
-import {Activity,Check,MessageCircle,Zap,Settings,HelpCircle,PanelLeftClose,PanelLeftOpen,RefreshCw,LogOut,Sticker,Images,Bookmark} from 'lucide-react'
+import {motion,AnimatePresence,useIsPresent,useReducedMotion,type HTMLMotionProps} from 'framer-motion'
+import {Activity,Check,MessageCircle,Zap,Settings,HelpCircle,PanelLeftClose,PanelLeftOpen,RefreshCw,LogOut,Sticker,Images,Bookmark,Puzzle} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {WindowDragRegion,WindowControls} from '@/components/ui/window-controls'
 import {Avatar,AvatarFallback,AvatarImage} from '@/components/ui/avatar'
@@ -34,20 +37,24 @@ import {AccountAssetsPage} from './AccountAssetsPage'
 import {useWindowEdges} from './useWindowEdges'
 import {AppTutorial} from './AppTutorial'
 import {OnlineCenter} from './OnlineCenter'
-import {useAssetTutorial} from './AssetTutorial'
+import {appTutorialStatus,useAssetTutorial} from './AssetTutorial'
 import {ImageRecoveryHelp} from './ImageRecoveryHelp'
 
-const titles:Record<string,string>={overview:'概览',sessions:'会话',tasks:'任务',stickers:'表情包',moments:'朋友圈',settings:'设置',about:'关于',favorites:'收藏'}
+const titles:Record<string,string>={overview:'概览',annual:'年报',sessions:'会话',tasks:'任务',stickers:'表情包',moments:'朋友圈',plugins:'插件',settings:'设置',about:'关于',favorites:'收藏'}
 const active=(status:string)=>status==='queued'||status==='running'
 const report=(error:any)=>toast.error('操作未完成',{description:error.message,duration:Infinity})
 
 const exportToastId=(taskId:string)=>'export-complete-'+taskId
 
-function notifyExportComplete(task:{id:string;session_failed?:number;partial_shards?:number;partial_database?:boolean}){
+function notifyExportComplete(task:{id:string;category:string;format?:string;title:string;session_failed?:number;partial_shards?:number;partial_database?:boolean}){
   const options={
     id:exportToastId(task.id),
     duration:8000,
     action:{label:'打开文件位置',onClick:()=>void call('open_task_folder',{id:task.id}).catch(report)},
+  }
+  if(task.category==='annual'){
+    toast.success(task.format==='html'?'HTML 年报已保存':'年报海报已保存',{...options,description:task.title})
+    return
   }
   if(task.partial_shards){
     const failed=task.session_failed?`，另有 ${task.session_failed} 个会话导出失败`:''
@@ -68,6 +75,18 @@ function notifyExportComplete(task:{id:string;session_failed?:number;partial_sha
         className="cursor-pointer rounded-sm text-primary underline underline-offset-3 hover:no-underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
         onClick={()=>void call('source',{name:'project'}).catch(report)}>Star</button>。</p>,
   })
+}
+
+function AnnualNavButton({className,children,...button}:Pick<HTMLMotionProps<'button'>,'id'|'className'|'onClick'> & {children:ReactNode}){
+  const present=useIsPresent()
+  const reduced=useReducedMotion()
+  const closed={height:0,marginBottom:0,opacity:0,x:-8}
+  return <motion.button {...button} disabled={!present} aria-hidden={!present}
+    className="block w-full overflow-hidden rounded-lg disabled:pointer-events-none"
+    initial={closed} animate={{height:'auto',marginBottom:2,opacity:1,x:0}} exit={closed}
+    transition={{duration:reduced?0:present?.34:.22,ease:[.22,.8,.25,1]}}>
+    <span className={className}>{children}</span>
+  </motion.button>
 }
 
 export function App(){
@@ -102,22 +121,25 @@ export function App(){
   },[])
   const update=useCallback((data:any,appearanceOnly=false)=>{
     const current=stateRef.current
-    // Only explicit appearance actions change an initialized theme. A delayed
-    // poll must not undo it, nor may a settings reply restore older task data.
-    if(current)data=appearanceOnly
+    // A plugin can change the active palette or remove it. Preserve explicit
+    // appearance changes while an animation or a settings request is in flight.
+    const syncPalette=current?.accent?.startsWith('plugin:')&&!appearanceBusy.current&&
+      data.theme===current.theme&&(data.accent===current.accent||!data.accents?.some((a:any)=>a.id===current.accent))
+    if(current&&!syncPalette)data=appearanceOnly
       ? {...current,theme:data.theme,accent:data.accent,appearance:data.appearance}
       : {...data,theme:current.theme,accent:current.accent,appearance:current.appearance}
     if(pendingSort.current)data={...data,session_sort:pendingSort.current}
     const changed=JSON.stringify(current)!==JSON.stringify(data)
     if(changed)setState(data)
     stateRef.current=data
-    if(!current||appearanceOnly){
+    if(!current||appearanceOnly||(syncPalette&&JSON.stringify(current.appearance)!==JSON.stringify(data.appearance))){
       const root=document.documentElement
       root.classList.toggle('dark',data.theme==='dark')
       for(const [key,value] of Object.entries(data.appearance||{}))root.style.setProperty('--'+key,String(value))
     }
     if(!changed)return
     if(current){
+      notifyPluginChanges(current.plugins,data.plugins)
       if(current.session_scope!==data.session_scope && !changingLibrary.current)clearSessionView()
       const taskIds=new Set(data.tasks.map((task:any)=>task.id))
       for(const task of current.tasks){
@@ -198,9 +220,11 @@ export function App(){
       try{
         // Read before mounting the tutorial: displaying it persists "seen".
         // Finishing it must not start a deferred reconnect in this first run.
-        const [data,tutorial]=await Promise.all([call('state'),call('tutorial_status',{kind:'app'}).catch(()=>({seen:false}))])
+        const startup=appTutorialStatus()
+        const data=await call('state')
         if(stopped)return;update(data)
         if(data.library)try{await load()}catch(error){report(error)}
+        const tutorial=await startup
         if(stopped)return
         window.__ready=true
         if(isMac||tutorial.seen!==true)return
@@ -243,11 +267,11 @@ export function App(){
   }
   const batchIds=()=>[...selected].map(id=>id.replace(/^(group|friend)_/,''))
   const getBatch=(event:MouseEvent<HTMLButtonElement>)=>chooseItems(batchIds(),undefined,event)
-  const showPreview=(id:string,event?:SyntheticEvent<HTMLElement>)=>{
+  const showPreview=(id:string,event?:SyntheticEvent<HTMLElement>,initialFilter?:PreviewFilter)=>{
     const session=sessions.find(s=>s.username===id)
     if(!session)return
     recordPreviewTriggerShape(event)
-    setPreview({type:session.is_group?'group':'friend',id,name:session.display,scope:state.session_scope})
+    setPreview({type:session.is_group?'group':'friend',id,name:session.display,scope:state.session_scope,initialFilter})
     setPreviewOpen(true)
   }
   const restoreSequence=useRef(0)
@@ -347,8 +371,9 @@ export function App(){
         start:config.customStartDate||'',end:config.customEndDate||'',query:config.keywords,
         includeSystemMessages:config.includeSystemMessages,quickExport:config.quickExport,
         includeAvatars:config.includeAvatars,allowRemoteMedia:config.allowRemoteMedia,
+        voiceTranscription:config.voiceTranscription,
         skipDownloadResourceTypes:config.skipDownloadResourceTypes||[],archiveZip:config.archiveZip,
-        archiveEncrypt:config.archiveEncrypt,archivePassword:config.archivePassword,
+        archiveEncrypt:config.archiveEncrypt,...(config.archivePassword?{archivePassword:config.archivePassword}:{}),
       })
       setExportOpen(false);setTab('tasks');await refresh()
     }catch(e){report(e);throw e}
@@ -384,34 +409,46 @@ export function App(){
     }
   })
   const {openIncremental,dialog:incrementalDialog}=useIncrementalExport(!!state?.library&&!state.library.demo,()=>{setTab('tasks');void refresh()})
+  const plugins:Plugin[]=state?.plugins||[]
+  const annual=state?.annual_enabled===true
+  useEffect(()=>{if(tab==='annual'&&!annual)setTab('overview')},[tab,annual])
   // Test hooks exercise this same page and bridge, using only fictional records.
   window.__wce={setTab,demo,chooseItems,closePreview:()=>setPreviewOpen(false),showPreview,sessions,state}
   if(!state)return <div className="h-screen grid place-items-center bg-background"><Loader size={24}/></div>
   const tutorialOpen=onboarding.open||assetOverlayOpen||mcpTutorialOpen
   const tasks=state.tasks,exports=tasks.filter((t:any)=>t.kind==='export'),stats={total:exports.length,running:exports.filter((t:any)=>active(t.status)).length,completed:exports.filter((t:any)=>t.status==='completed').length}
   const overviewStats=state.library?stats:{total:0,running:0,completed:0}
-  const nav=[{id:'overview',label:'概览',icon:Activity},{id:'sessions',label:'会话',icon:MessageCircle},{id:'tasks',label:'任务',icon:Zap},{id:'stickers',label:'表情包',icon:Sticker},{id:'moments',label:'朋友圈',icon:Images},{id:'favorites',label:'收藏',icon:Bookmark}]
-  const bottom=[{id:'settings',label:'设置',icon:Settings},{id:'about',label:'关于',icon:HelpCircle}]
-  const navButton=(item:any)=>{const Icon=item.icon;return <motion.button key={item.id} id={`nav-${item.id}`} onClick={()=>setTab(item.id)} className={`w-full flex items-center gap-2.5 px-2 py-[6px] text-[14px] font-medium rounded-lg transition-colors ${tab===item.id?'text-primary bg-primary/10':'text-muted-foreground hover:text-foreground hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'}`}><Icon className="w-[18px] h-[18px] flex-shrink-0"/><span className="truncate">{item.label}</span>{item.id==='tasks'&&stats.running>0&&<Loader size={12} className="ml-auto text-blue-600"/>}</motion.button>}
+  const nav=[{id:'overview',label:'概览',icon:Activity},...(annual?[{id:'annual',label:'年报',icon:BookOpen}]:[]),{id:'sessions',label:'会话',icon:MessageCircle},{id:'tasks',label:'任务',icon:Zap},{id:'stickers',label:'表情包',icon:Sticker},{id:'moments',label:'朋友圈',icon:Images},{id:'favorites',label:'收藏',icon:Bookmark}]
+  const canTranscribe=voiceEnabled(plugins)
+  const bottom=[{id:'plugins',label:'插件',icon:Puzzle},{id:'settings',label:'设置',icon:Settings},{id:'about',label:'关于',icon:HelpCircle}]
+  const navButton=(item:any)=>{const Icon=item.icon,hasUpdate=item.id==='plugins'&&plugins.some(pluginUpdate);const Item=item.id==='annual'?AnnualNavButton:motion.button;return <Item key={item.id} id={`nav-${item.id}`} aria-description={hasUpdate?'有插件可更新':undefined} onClick={()=>setTab(item.id)} className={`w-full flex items-center gap-2.5 px-2 py-[6px] text-[14px] font-medium rounded-lg transition-colors ${tab===item.id?'text-primary bg-primary/10':'text-muted-foreground hover:text-foreground hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'}`}><Icon className="w-[18px] h-[18px] flex-shrink-0"/><span className={hasUpdate?'relative':'truncate'}>{item.label}{hasUpdate&&<i className="online-update-dot" aria-hidden="true"/>}</span>{item.id==='tasks'&&stats.running>0&&<Loader size={12} className="ml-auto text-blue-600"/>}</Item>}
   const deleteTask=(t:any)=>toast.info('删除这条任务记录？',{description:t.title+' · 导出的文件仍会保留',duration:Infinity,action:{label:'删除记录',onClick:()=>nativeAction('delete_task',{id:t.id})}})
   const taskRow=(t:any,compact=false)=><TaskRow key={t.id} task={t} compact={compact} onAction={(action,id)=>nativeAction(action,{id})} onDelete={deleteTask} onIncremental={openIncremental}/>
-  return <TooltipProvider><div className="flex h-screen w-full bg-background font-sans overflow-hidden"><AnimatePresence initial={false}>{sidebar&&<motion.div initial={{width:0,opacity:0}} animate={{width:208,opacity:1}} exit={{width:0,opacity:0}} className="h-full flex flex-col flex-shrink-0 overflow-hidden select-none relative"><div className="w-[208px] h-full flex flex-col"><button onClick={openConnect} className="flex items-center px-4 h-14 flex-shrink-0 text-left"><div className="flex items-center gap-2.5 min-w-0"><Avatar className="w-7 h-7 flex-shrink-0 rounded-full">{state.library?.profile?.avatar_url&&<AvatarImage src={state.library.profile.avatar_url}/>}<AvatarFallback className="text-[11px] rounded-full">{state.library?.profile?.name?.[0]||<img src="./icon.svg" className="w-full h-full" alt="Moect"/>}</AvatarFallback></Avatar><span className="text-[14px] font-semibold text-foreground truncate">{state.library?.name||'Moect'}</span></div></button><div className="flex-1 overflow-y-auto px-2 py-1"><div className="space-y-0.5">{nav.map(navButton)}</div><div className="mt-4 mb-1 px-2"><span className="text-[12px] font-medium text-muted-foreground/60 uppercase tracking-wider">系统</span></div><div className="space-y-0.5">{bottom.map(navButton)}</div></div><div className="sidebar-footer flex-shrink-0 pb-2 space-y-1"><div className="sidebar-links" role="group" aria-label="项目链接"><button type="button" onClick={()=>nativeAction('source',{name:'project'})} title="打开 GitHub 仓库"><span>GitHub</span></button><button type="button" onClick={()=>nativeAction('source',{name:'website'})} title="打开 Moect 官网"><span>Moect</span></button></div><div className="sidebar-actions" role="group" aria-label="更新、公告与外观"><div id="sidebar-online"/><button onClick={theme} disabled={changingAppearance} aria-busy={changingAppearance} title="切换亮暗" className="sidebar-theme-shortcut inline-flex h-9 w-9 items-center justify-center rounded-full bg-transparent hover:bg-accent transition-colors"><ThemeToggleIcon dark={state.theme==='dark'}/></button></div></div></div></motion.div>}</AnimatePresence><div className="flex-1 flex flex-col overflow-hidden sm:m-2 sm:rounded-xl sm:border sm:border-black/[0.05] sm:shadow-[0_2px_8px_rgba(0,0,0,0.015)] bg-card dark:border-white/[0.06]"><div className="flex flex-shrink-0 items-center justify-between border-b border-black/[0.06] dark:border-white/[0.06] px-4 h-12"><div className="flex items-center gap-2 text-[14px]"><button onClick={()=>setSidebar(!sidebar)} aria-label="切换侧栏" className="p-1 -ml-1 rounded-full text-muted-foreground/60 hover:text-muted-foreground hover:bg-black/[0.04] dark:hover:bg-white/[0.04] transition-colors">{sidebar?<PanelLeftClose className="w-4 h-4"/>:<PanelLeftOpen className="w-4 h-4"/>}</button><span className="font-medium text-muted-foreground">Moect</span><span className="text-muted-foreground/30">/</span><span className="font-semibold text-foreground">{titles[tab]}</span></div><WindowDragRegion/><div className="flex items-center gap-2">{state.library?.demo&&<Badge variant="secondary" className="text-xs rounded-full">演示数据</Badge>}{tab==='sessions'&&<>{!isMac&&<Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2.5" disabled={!state.library?.live||startingImageRecovery||tasks.some((t:any)=>['connect','refresh_assets','recover_images'].includes(t.kind)&&active(t.status))} onClick={requestImageRecovery}>恢复图片读取</Button>}<Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2" onClick={()=>void reconnect()} title={isMac?'重新读取备份':'重新连接并整理微信'} disabled={connecting||tasks.some((t:any)=>['connect','refresh_assets','recover_images'].includes(t.kind)&&active(t.status))||loading||!state.library}>{loading?<Loader size={16}/>:<RefreshCw className="w-4 h-4"/>}</Button><Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2.5" onClick={()=>{setBatch(!batch);setSelected(new Set())}}>批量选择</Button></>}{tab==='tasks'&&<Button size="sm" className="h-8 text-[13px] rounded-full px-2.5" onClick={()=>setTab('sessions')}>新建任务</Button>}<Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2.5" onClick={openConnect}>{sourceLabel}</Button><WindowControls/></div></div><div className={tab==='overview'?'flex-1 overflow-auto overview-scroll':'flex-1 overflow-auto'}>
-  {!!state.library?.partial_shards&&['overview','sessions'].includes(tab)&&
+  return <TooltipProvider><div className="flex h-screen w-full bg-background font-sans overflow-hidden"><AnimatePresence initial={false}>{sidebar&&<motion.div initial={{width:0,opacity:0}} animate={{width:208,opacity:1}} exit={{width:0,opacity:0}} className="h-full flex flex-col flex-shrink-0 overflow-hidden select-none relative"><div className="w-[208px] h-full flex flex-col"><button onClick={openConnect} className="flex items-center px-4 h-14 flex-shrink-0 text-left"><div className="flex items-center gap-2.5 min-w-0"><Avatar className="w-7 h-7 flex-shrink-0 rounded-full">{state.library?.profile?.avatar_url&&<AvatarImage src={state.library.profile.avatar_url}/>}<AvatarFallback className="text-[11px] rounded-full">{state.library?.profile?.name?.[0]||<img src="./icon.svg" className="w-full h-full" alt="Moect"/>}</AvatarFallback></Avatar><span className="text-[14px] font-semibold text-foreground truncate">{state.library?.name||'Moect'}</span></div></button><div className="flex-1 overflow-y-auto px-2 py-1"><div className="space-y-0.5"><AnimatePresence initial={false}>{nav.map(navButton)}</AnimatePresence></div><div className="mt-4 mb-1 px-2"><span className="text-[12px] font-medium text-muted-foreground/60 uppercase tracking-wider">系统</span></div><div className="space-y-0.5">{bottom.map(navButton)}</div></div><div className="sidebar-footer flex-shrink-0 pb-2 space-y-1"><div className="sidebar-links" role="group" aria-label="项目链接"><button type="button" onClick={()=>nativeAction('source',{name:'project'})} title="打开 GitHub 仓库"><span>GitHub</span></button><button type="button" onClick={()=>nativeAction('source',{name:'website'})} title="打开 Moect 官网"><span>Moect</span></button></div><div className="sidebar-actions" role="group" aria-label="更新、公告与外观"><div id="sidebar-online"/><button onClick={theme} disabled={changingAppearance} aria-busy={changingAppearance} title="切换亮暗" className="sidebar-theme-shortcut inline-flex h-9 w-9 items-center justify-center rounded-full bg-transparent hover:bg-accent transition-colors"><ThemeToggleIcon dark={state.theme==='dark'}/></button></div></div></div></motion.div>}</AnimatePresence><div className="flex-1 flex flex-col overflow-hidden sm:m-2 sm:rounded-xl sm:border sm:border-black/[0.05] sm:shadow-[0_2px_8px_rgba(0,0,0,0.015)] bg-card dark:border-white/[0.06]"><div className="flex flex-shrink-0 items-center justify-between border-b border-black/[0.06] dark:border-white/[0.06] px-4 h-12"><div className="flex items-center gap-2 text-[14px]"><button onClick={()=>setSidebar(!sidebar)} aria-label="切换侧栏" className="p-1 -ml-1 rounded-full text-muted-foreground/60 hover:text-muted-foreground hover:bg-black/[0.04] dark:hover:bg-white/[0.04] transition-colors">{sidebar?<PanelLeftClose className="w-4 h-4"/>:<PanelLeftOpen className="w-4 h-4"/>}</button><span className="font-medium text-muted-foreground">Moect</span><span className="text-muted-foreground/30">/</span><span className="font-semibold text-foreground">{titles[tab]}</span></div><WindowDragRegion/><div className="flex items-center gap-2">{state.library?.demo&&<Badge variant="secondary" className="text-xs rounded-full">演示数据</Badge>}{tab==='sessions'&&<>{!isMac&&<Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2.5" disabled={!state.library?.live||startingImageRecovery||tasks.some((t:any)=>['connect','refresh_assets','recover_images'].includes(t.kind)&&active(t.status))} onClick={requestImageRecovery}>恢复图片读取</Button>}<Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2" onClick={()=>void reconnect()} title={isMac?'重新读取备份':'重新连接并整理微信'} disabled={connecting||tasks.some((t:any)=>['connect','refresh_assets','recover_images'].includes(t.kind)&&active(t.status))||loading||!state.library}>{loading?<Loader size={16}/>:<RefreshCw className="w-4 h-4"/>}</Button><Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2.5" onClick={()=>{setBatch(!batch);setSelected(new Set())}}>批量选择</Button></>}{tab==='tasks'&&<Button size="sm" className="h-8 text-[13px] rounded-full px-2.5" onClick={()=>setTab('sessions')}>新建任务</Button>}<Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2.5" onClick={openConnect}>{sourceLabel}</Button><WindowControls/></div></div><div className={tab==='overview'?'flex-1 overflow-auto overview-scroll':tab==='annual'?'flex flex-1 min-h-0 flex-col overflow-hidden':'flex-1 overflow-auto'}>
+  {!!state.library?.partial_shards&&['overview','sessions','annual'].includes(tab)&&
     <p role="status" className="mx-4 mt-3 rounded-xl bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200">
       当前仅显示可读取的记录，{state.library.partial_shards} 个数据库异常。导出内容可能不完整，请打开完整备份。
     </p>}
   {tab==='overview'&&<div className="p-6 space-y-6"><div className="flex items-center gap-4"><Avatar className="w-12 h-12 rounded-full">{state.library?.profile?.avatar_url&&<AvatarImage src={state.library.profile.avatar_url}/>}<AvatarFallback className="rounded-full text-sm">{state.library?.profile?.name?.[0]||<img src="./icon.svg" className="w-full h-full" alt="Moect"/>}</AvatarFallback></Avatar><div><h2 className="text-lg font-semibold text-foreground">{state.library?.name||'Moect'}</h2><div className="flex items-center gap-2 mt-0.5 text-sm text-muted-foreground"><span>{state.library?(state.library.demo?'演示归档 · 虚构数据':`微信 ${state.library.profile?.alias||state.library.profile?.wxid||'本地归档'}`):isMac?'本地模式 · 尚未打开备份':'本地模式 · 尚未连接微信'}</span></div></div></div><div className="grid grid-cols-3 gap-4"><div className="rounded-xl p-4"><div className="text-sm text-muted-foreground">导出任务</div><div className="text-2xl font-semibold tracking-tight mt-1">{overviewStats.total}</div><div className="text-xs text-muted-foreground/60 mt-1">进行中 {overviewStats.running} · 完成 {overviewStats.completed}</div></div><div className="rounded-xl p-4"><div className="text-sm text-muted-foreground">群组</div><div className="text-2xl font-semibold tracking-tight mt-1">{groups.length}</div></div><div className="rounded-xl p-4"><div className="text-sm text-muted-foreground">好友</div><div className="text-2xl font-semibold tracking-tight mt-1">{friends.filter(friend=>!friend.sessionCategory||friend.sessionCategory==='friend').length}</div></div></div><div className="flex items-center gap-3"><Button onClick={event=>state.library?setTab('sessions'):openConnect(event)} className="rounded-full">{state.library?'新建任务':sourceLabel}</Button><Button variant="outline" onClick={()=>setTab('sessions')} className="rounded-full">浏览会话</Button><Button variant="outline" onClick={()=>setTab('tasks')} className="rounded-full">查看任务</Button></div>{!state.library&&<div className="rounded-xl bg-card p-6 space-y-4"><div className="space-y-1.5"><h3 className="text-[15px] font-semibold">{sourceLabel}，开始导出</h3><p className="text-[13px] text-muted-foreground/80 leading-relaxed">{isMac?'选择未加密的 iPhone 备份，或已解密的电脑微信 4.x 备份。也可以先体验演示数据。':'保持电脑微信登录，然后点击“连接微信”。也可以打开已有的解密备份，或体验演示数据。'}</p></div><Button variant="outline" className="rounded-full" onClick={demo}>体验演示</Button></div>}{state.library&&exports.length>0&&<div><div className="flex items-center justify-between mb-3"><h3 className="text-sm font-medium">最近任务</h3><button onClick={()=>setTab('tasks')} className="text-sm text-muted-foreground hover:text-foreground">查看全部</button></div><div className="rounded-xl divide-y divide-black/[0.04] dark:divide-white/[0.04] overflow-hidden">{exports.slice(0,5).map((t:any)=>taskRow(t,true))}</div></div>}</div>}
   {tab==='sessions'&&<div inert={visibilitySaving} className="px-4 pt-2 pb-5 space-y-2">{state.library?<SessionList key={state.session_scope} sortPreference={state.session_sort} onSortPreferenceChange={saveSessionSort} groups={groups} friends={friends} batchMode={batch} selectedItems={selected} recentActivityMap={recent} taskStatsMap={taskStats} onToggleBatchMode={()=>setBatch(!batch)} onToggleItem={toggle} onSelectMany={selectMany} onSelectAll={ids=>selectMany(ids||new Set(sessions.map(s=>(s.is_group?'group_':'friend_')+s.username)),'add')} onClearSelection={()=>setSelected(new Set())} onHideSelected={hide ? event=>hide(event,batchIds()) : undefined} hasHiddenSessions={state.hidden_session_count>0} onOpenBatchExportDialog={getBatch} canRestoreLastExport={!loading && !connectBusy && state.last_export_available && sessions.length>0} onRestoreLastExport={restoreLastExport} onCancelRestore={cancelRestore} onExportChat={(id,event)=>chooseItems([id],undefined,event)} onPreviewChat={showPreview}/>:<div className="rounded-xl bg-card p-6 space-y-4"><h3 className="text-[15px] font-semibold">{isMac?'尚未打开备份':'尚未连接微信归档'}</h3><p className="text-[13px] text-muted-foreground/80 leading-relaxed">{isMac?'打开备份后，可以预览消息或批量导出。':'连接已登录的微信，或打开已有的解密备份。'}</p><div className="flex gap-2"><Button onClick={openConnect} className="rounded-full">{sourceLabel}</Button>{!isMac&&<Button onClick={()=>void importArchive()} variant="outline" className="rounded-full">打开备份</Button>}<Button onClick={demo} variant="ghost" className="rounded-full">演示模式</Button></div></div>}</div>}
-  {onboarding.checked&&!onboarding.open&&(tab==='stickers'||tab==='moments')&&<AccountAssetsPage key={tab+'-'+state.session_scope} kind={tab} library={state.library} busy={startingImageRecovery||tasks.some((t:any)=>['connect','refresh_assets','recover_images'].includes(t.kind)&&active(t.status))} timelineHelpHidden={state.moments_timeline_help_hidden} onHideTimelineHelp={()=>hideAssetHelp('moments_timeline_help_hidden')} onConnect={openConnect} onExportQueued={()=>{setTab('tasks');void refresh()}} onRefreshQueued={()=>void refresh()} onTutorialChange={setAssetOverlayOpen} onRecoverImages={requestImageRecovery}/>}
-  {onboarding.checked&&!onboarding.open&&tab==='favorites'&&<FavoritesPage key={state.session_scope} library={state.library} busy={startingImageRecovery||tasks.some((t:any)=>['connect','refresh_assets','recover_images'].includes(t.kind)&&active(t.status))} helpHidden={state.favorites_help_hidden} onHideHelp={()=>hideAssetHelp('favorites_help_hidden')} onConnect={openConnect} onExportQueued={()=>{setTab('tasks');void refresh()}} onRefreshQueued={()=>void refresh()} onOverlayChange={setAssetOverlayOpen} onRecoverImages={requestImageRecovery}/>}
+  {onboarding.checked&&!onboarding.open&&(tab==='stickers'||tab==='moments')&&<AccountAssetsPage key={tab+'-'+state.session_scope} kind={tab} library={state.library} busy={startingImageRecovery||tasks.some((t:any)=>['connect','refresh_assets','recover_images'].includes(t.kind)&&active(t.status))}
+    timelineHelpHidden={state.moments_timeline_help_hidden} onHideTimelineHelp={()=>hideAssetHelp('moments_timeline_help_hidden')} onConnect={openConnect} onExportQueued={()=>{setTab('tasks');void refresh()}} onRefreshQueued={()=>void refresh()} onTutorialChange={setAssetOverlayOpen} onRecoverImages={requestImageRecovery}/>}
+  {onboarding.checked&&!onboarding.open&&tab==='favorites'&&<FavoritesPage key={state.session_scope} library={state.library} canTranscribe={canTranscribe} busy={startingImageRecovery||tasks.some((t:any)=>['connect','refresh_assets','recover_images'].includes(t.kind)&&active(t.status))} helpHidden={state.favorites_help_hidden} onHideHelp={()=>hideAssetHelp('favorites_help_hidden')} onConnect={openConnect} onExportQueued={()=>{setTab('tasks');void refresh()}} onRefreshQueued={()=>void refresh()} onOverlayChange={setAssetOverlayOpen} onRecoverImages={requestImageRecovery}/>}
   {tab==='tasks'&&<TasksPage tasks={tasks} onAction={(action,id)=>void nativeAction(action,{id})} onDelete={deleteTask} onChanged={update} onIncremental={openIncremental}/>}
+  {tab==='annual'&&annual&&<AnnualPage key={[state.session_scope,state.library?.data_revision,state.hidden_session_count].join(':')}
+    scope={state.session_scope} onConnect={openConnect} onSaved={refresh}
+    onPreview={(id,year,day)=>sessions.some(s=>s.username===id)?showPreview(id,undefined,{start:(day||year+'-01-01')+'T00:00',end:(day||year+'-12-31')+'T23:59'}):toast.error('当前会话不可用，请刷新后重试')}
+    onExport={(id,year)=>sessions.some(s=>s.username===id)?chooseItems([id],{start:year+'-01-01T00:00',end:year+'-12-31T23:59'}):toast.error('当前会话不可用，请刷新后重试')}/>}
+  {tab==='plugins'&&<PluginsPage plugins={plugins} annualEnabled={annual}
+    onAnnualSaved={enabled=>update({...stateRef.current,annual_enabled:enabled})} onChanged={refresh} onAction={nativeAction}/>}
   {tab==='settings'&&<SettingsPage state={state} changingAppearance={changingAppearance} onTheme={theme} onAccent={accent} onAction={action=>void nativeAction(action)} onConnect={openConnect} onImport={()=>void importArchive()} onShowHidden={showList} onDemo={demo} onTutorial={onboarding.show} mcpTutorialOpen={mcpTutorialOpen} onMcpTutorialChange={setMcpTutorialOpen} onStorageChanged={refresh} onError={report}/> }
   {tab==='about'&&<AboutPage version={state.version} onSource={name=>void nativeAction('source',{name})}/> }
   </div></div></div>
   {incrementalDialog}
   {hiddenDialog}
   <MessagePreviewModal open={previewOpen} onClose={()=>setPreviewOpen(false)} chat={preview} triggerShape={previewTriggerShape} onRefresh={()=>reconnect(true)} refreshing={connectBusy} revision={state.library?.data_revision} onExport={(filter,event)=>{if(preview)chooseItems([preview.id],filter,event)}}/>
-  <BatchExportDialog open={exportOpen} onOpenChange={setExportOpen} items={exportItems} outputDir={state.export_dir} onChooseOutput={()=>nativeAction('choose_output')} initialFilter={exportFilter} triggerShape={exportTriggerShape} onExport={exportChats}/>
+  <BatchExportDialog open={exportOpen} onOpenChange={setExportOpen} items={exportItems} outputDir={state.export_dir} onChooseOutput={()=>nativeAction('choose_output')} initialFilter={exportFilter} triggerShape={exportTriggerShape} onExport={exportChats}
+    canTranscribe={canTranscribe}/>
   <Dialog open={connectOpen} onOpenChange={open=>{if(!isMac||!connecting)setConnectOpen(open)}}><DialogContent frosted triggerShape={connectTriggerShape} className="flex max-h-[calc(100vh-2rem)] w-[calc(100%_-_2rem)] flex-col gap-4 p-5 sm:p-8">
     {isMac?<MacBackupDialog hasLibrary={!!state.library} onCloseLibrary={logout} onOpen={importArchive} busy={connecting}/>:<>
     <div className="shrink-0">
@@ -439,7 +476,7 @@ export function App(){
     </div>
     </>}
   </DialogContent></Dialog>
-  <AppTutorial open={onboarding.open} onClose={onboarding.close}/><OnlineCenter version={state.version} summary={state.online} sidebar={sidebar} blocked={!onboarding.checked||tutorialOpen||imageRecoveryHelpOpen||connectOpen||previewOpen||exportOpen}/>
+  {onboarding.open&&<AppTutorial onClose={onboarding.close}/>} <OnlineCenter version={state.version} summary={state.online} sidebar={sidebar} blocked={!onboarding.checked||tutorialOpen||imageRecoveryHelpOpen||connectOpen||previewOpen||exportOpen}/>
   <ImageRecoveryHelp open={imageRecoveryHelpOpen} busy={startingImageRecovery} triggerShape={recoveryTriggerShape} onOpenChange={setImageRecoveryHelpOpen} onStart={startImageRecovery}/>
   {onboarding.checked&&!tutorialOpen&&<Toaster position="bottom-right" theme="macos"/>}</TooltipProvider>
 }

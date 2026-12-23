@@ -179,13 +179,18 @@ class FinderData(Wx4Data):
     def _name2id(self, con):
         return {}
 
-    def message_fields(self, row, names, session, shard, *, for_export=True):
+    def message_fields(self, row, names, session, shard, *, for_export=True, for_stats=False):
         direction = row['real_sender_id']
         sender = self.wxid if direction == 0 else session
         if direction != 0 and session.endswith('@chatroom'):
             prefix = to_text(row['message_content'])[:256].split('\n', 1)[0].rstrip('\r')
             sender = prefix[:-1] if re.fullmatch(r'[\w.@-]+:', prefix) else ''
-        return super().message_fields(row, {direction: sender}, session, shard, for_export=for_export)
+        msg = super().message_fields(row, {direction: sender}, session, shard,
+                                     for_export=for_export, for_stats=for_stats)
+        if for_stats:
+            # Des identifies incoming group media even when there is no member prefix.
+            msg['is_sender'] = (direction == 0) if direction in (0, 1) else None
+        return msg
 
     def media(self, msg):
         if msg.get('_forward_item') or type(msg.get('local_id')) is not int:
