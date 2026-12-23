@@ -12,6 +12,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from itertools import chain, islice
+from io import BytesIO
 
 from .account_assets import StickerCatalog,MomentsCatalog,HASH,moment_selection,moment_preview
 from .avatars import image_type
@@ -91,8 +92,8 @@ def collection_media(records, store, process, fork, prepare, needs_media, status
                 return None, group, None
             folder = Path(temporary)/str(index)
             folder.mkdir()
-            with closing(ResourceStore(store.data, '', folder, store.cancel, status,
-                                       {'includeAvatars': False}, report=False)) as worker:
+            with closing(type(store)(store.data, '', folder, store.cancel, status,
+                                       store.preferences, report=False, transcribe=store.transcribe)) as worker:
                 resolve = fork(worker)
                 results = [resolve(item) for item in group]
                 return folder, results, worker.stats
@@ -197,6 +198,53 @@ def export_stickers(archive,library,payload,folder,assets,progress,cancel,status
         data['resource_summary']=dict(resources.stats)
     cancel();write_collection(folder,assets,data,cancel)
     return {'name':name,'path':str(folder/'index.html'),'count':len(data['items']),'format':'stickers','resource_summary':data['resource_summary']}
+
+
+class MomentImageStore(ResourceStore):
+    """Read the dimensions from verified image bytes, before worker files are moved or zipped."""
+    def _copy(self, source, category, blob=None, *args, **kwargs):
+        result = super()._copy(source, category, blob, *args, **kwargs)
+        if category == 'image' and blob:
+            from PIL import Image
+            try:
+                with Image.open(BytesIO(blob)) as image:
+                    result['_hd'] = max(image.size) >= 700
+            except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+                pass
+        return result
+
+
+class MomentImageMonths:
+    def __init__(self):
+        self.counts = {}
+
+    def add(self, timestamp, media):
+        row = None
+        for item in media:
+            # Count each post image once. Video covers and explicitly skipped images don't count.
+            hd = False
+            for resource in item['resources']:
+                if resource.pop('_hd', False) and resource.get('role') == 'main':
+                    hd = True
+            if item['kind'] != 'image' or item['status'] == 'skipped':
+                continue
+            if row is None:
+                month = ''
+                if timestamp:
+                    try:
+                        month = datetime.fromtimestamp(timestamp, WECHAT_TIME_ZONE).strftime('%Y-%m')
+                    except (ValueError, OverflowError, OSError):
+                        pass
+                row = self.counts.setdefault(month, dict(month=month or '未知月份', hd=0, thumbnail=0, missing=0))
+            if not item['resources']:
+                row['missing'] += 1
+            elif hd and item['status'] != 'thumbnail':
+                row['hd'] += 1
+            else:
+                row['thumbnail'] += 1
+
+    def rows(self):
+        return [self.counts[key] for key in sorted(self.counts, reverse=True)]
 
 
 class MomentResources:
@@ -381,7 +429,9 @@ class MomentResources:
                 if result:
                     if resource.get('role'):result['role']=resource['role']
                     copied.append(result)
-            if copied:return {**cached,'resources':copied}
+            if copied:
+                details = {k:cached[k] for k in ('reason','diagnostics') if k in cached}
+                return {**details,'kind':kind,'status':cached.get('status','available'),'resources':copied}
         for source,role in self.local_candidates(hints):
             if role=='thumbnail':thumbnails.append(source);continue
             resource=self.convert(source,kind,hints)
@@ -532,7 +582,8 @@ def export_moments(archive,library,payload,folder,assets,progress,cancel,status)
     if not posts:raise ValueError('备份中没有符合条件的朋友圈，请调整筛选范围。')
     total=len(posts)
     progress(0,total)
-    resources=ResourceStore(archive.data,'',folder,cancel,status,{'includeAvatars':False})
+    months=MomentImageMonths()
+    resources=MomentImageStore(archive.data,'',folder,cancel,status,{'includeAvatars':False})
     resolver=MomentResources(resources,Path(library.get('assets_root') or library['root'])/'preview')
     avatars={}
     def avatar(uid):
@@ -578,7 +629,8 @@ def export_moments(archive,library,payload,folder,assets,progress,cancel,status)
                 if person.get('reply_uid'):
                     person['reply_name']=archive.data.name_of(person['reply_uid']) or person.get('reply_name') or person['reply_uid']
             for comment,attachments in zip(item.get('comments',[]),comment_media):
-                comment['resources']=attachments
+                comment['resources']=clean(attachments)
+            months.add(post['create_time'],post_media)
             if post['status']=='unsupported':resources.stats['unsupported']+=1
             for result in post_media:
                 item['resources'].extend(result['resources']);item['media_status'].append(result['status'])
@@ -596,4 +648,5 @@ def export_moments(archive,library,payload,folder,assets,progress,cancel,status)
     cancel();write_collection(folder,assets,data,cancel)
     timestamps=[p['create_time'] for p in data['items'] if p['create_time']]
     return {'name':name,'path':str(folder/'index.html'),'count':count,'format':'moments','resource_summary':data['resource_summary'],
+            'moment_months':months.rows(),
             'scope':selection,'start_time':min(timestamps) if timestamps else None,'end_time':max(timestamps) if timestamps else None}

@@ -118,7 +118,7 @@ class Archive:
                 streams.append(stream())
             yield from heapq.merge(*streams, key=lambda item: (_TIME_ORDER[type(item[0][0])], item[0]), reverse=descending)
 
-    def messages(self, session, options=None, descending=False, before=None, cancel=None, on_scan=None, *, for_export=False, source_check=None):
+    def messages(self, session, options=None, descending=False, before=None, cancel=None, on_scan=None, *, for_export=False, source_check=None, for_stats=False):
         options = options or {}
         query = options.get('query', '').strip().casefold()
         kind = options.get('kind', 'all')
@@ -134,7 +134,11 @@ class Archive:
                 if on_scan is not None:
                     on_scan(scanned)
                     scanned += 1
-                msg = self.data._build_msg(row, names, session, sort_key[1], for_export=for_export)
+                if for_stats and not query:
+                    # Keep the same chronological stream, sender resolution and kind classification.
+                    msg = self.data.message_fields(row, names, session, sort_key[1], for_stats=True)
+                else:
+                    msg = self.data._build_msg(row, names, session, sort_key[1], for_export=for_export)
                 if kind != 'all' and msg.get('kind') != kind:
                     continue
                 if query and query not in (msg.get('text', '') + ' ' + msg.get('sender', '')).casefold():

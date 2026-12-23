@@ -329,12 +329,24 @@ class SqliteExportTests(unittest.TestCase):
             self.assertTrue(task['has_session_progress'])
             self.assertEqual(task['resource_summary']['missing'], 1)
             self.assertIn('audio', task['size_info']['resources'])
+            for result in (0, 1):
+                with patch('app.QProcess') as process, patch('app.open_url') as open_url, patch.object(api, 'send') as send:
+                    api.request(json.dumps({'id':'1','action':'open_task_folder','payload':{'id':job_id}}))
+                    cmd, args = process.return_value.start.call_args.args
+                    self.assertEqual(cmd, 'dbus-send')
+                    self.assertEqual(args[-3:], ['org.freedesktop.FileManager1.ShowItems', 'array:string:'+path.as_uri(), 'string:'])
+                    send.assert_not_called()
+                    process.return_value.finished.connect.call_args.args[0](result)
+                    if result:
+                        self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()), path.parent)
+                    else:
+                        open_url.assert_not_called()
+                    send.assert_called_once_with('1', {'ok': True})
             with patch('app.open_url') as open_url, patch.object(api, 'send') as send:
-                for action, wanted in [('open_task_folder', path.parent),
-                                       ('open_export', path.parent if path.suffix=='.db' else path)]:
-                    api.request(json.dumps({'id':'1','action':action,'payload':{'id':job_id}}))
-                    self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()), wanted)
-                    send.assert_called_with('1', {'ok': True})
+                api.request(json.dumps({'id':'1','action':'open_export','payload':{'id':job_id}}))
+                wanted = path.parent if path.suffix == '.db' else path
+                self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()), wanted)
+                send.assert_called_once_with('1', {'ok': True})
         result = reopened.delete_tasks({'category':'sessions', 'ids':[job_id for job_id, _ in items]})
         self.assertEqual(result['deleted'], 2)
         self.assertFalse(result['state']['tasks'])

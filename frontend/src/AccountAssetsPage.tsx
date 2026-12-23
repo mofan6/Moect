@@ -1,5 +1,5 @@
 import {ArchiveOptions,useArchivePreferences} from './ArchiveOptions'
-import {useEffect,useMemo,useRef,useState} from 'react'
+import {memo,useEffect,useMemo,useRef,useState} from 'react'
 import {Download,Sticker,Images,Check} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {SelectionCheckbox} from '@/components/ui/batch-selection-checkbox'
@@ -16,6 +16,18 @@ import {WeChatText} from './WeChatText'
 type Props={kind:'stickers'|'moments';library:any;busy:boolean;timelineHelpHidden:boolean;onHideTimelineHelp:()=>Promise<void>;onConnect:()=>void;onExportQueued:()=>void}
 const field='h-9 rounded-full bg-black/[0.04] dark:bg-white/[0.06] px-3 text-[13px] border-0 outline-none min-w-0'
 const momentAuthorHelp='列表包含本机朋友圈缓存中出现的账号，重名时请选择具体 UID'
+
+const MomentThumbnails=memo(function MomentThumbnails({post,assetsRevision}:{post:any;assetsRevision?:string}){
+  return !post.thumbnails?.length?null:(
+    <div className="grid max-w-[330px] grid-cols-3 gap-1">
+      {post.thumbnails.slice(0,9).map((src:string,index:number)=>(
+        <ImagePreview key={index} src={src} alt="朋友圈图片" label={`放大朋友圈图片 ${index+1}`}
+          className="rounded-sm" thumbnailClassName="aspect-square w-full object-cover" loading="lazy"
+          loadFullSize={post.thumbnail_refs?.[index] ? ()=>call('preview_media',{kind:'moment_image',assetsRevision,...post.thumbnail_refs[index]}) : undefined}/>
+      ))}
+    </div>
+  )
+})
 
 export function AccountAssetsPage({kind,library,busy,timelineHelpHidden,onHideTimelineHelp,onConnect,onExportQueued}:Props){
   const packaging=useArchivePreferences(true)
@@ -170,7 +182,7 @@ export function AccountAssetsPage({kind,library,busy,timelineHelpHidden,onHideTi
             </div>
           </div>
           {data.posts?.length>0&&<>
-            <div className="moments-selection sticky top-0 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl bg-background/90 px-4 py-1.5 backdrop-blur-xl text-[13px]">
+            <div className="moments-selection sticky top-0 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl bg-background/90 dark:bg-popover/90 px-4 py-1.5 backdrop-blur-xl text-[13px]">
               <SelectionCheckbox label="全选" title="选择当前筛选范围内的全部朋友圈，包含其他页" showLabel
                 checked={chosen>0&&chosen<data.count?'mixed':chosen===data.count} disabled={loading||submitting}
                 onCheckedChange={checked=>{setAll(checked);setSelected(new Set())}}/>
@@ -193,15 +205,7 @@ export function AccountAssetsPage({kind,library,busy,timelineHelpHidden,onHideTi
                       {post.create_time?new Date(post.create_time*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'}):'时间待解析'}
                     </p>
                   </div>
-                  {post.thumbnails?.length>0&&(
-                    <div className="grid max-w-[330px] grid-cols-3 gap-1">
-                      {post.thumbnails.slice(0,9).map((src:string,index:number)=>(
-                        <ImagePreview key={index} src={src} alt="朋友圈图片" label={`放大朋友圈图片 ${index+1}`}
-                          className="rounded-sm" thumbnailClassName="aspect-square w-full object-cover" loading="lazy"
-                          loadFullSize={post.thumbnail_refs?.[index] ? ()=>call('preview_media',{kind:'moment_image',assetsRevision,...post.thumbnail_refs[index]}) : undefined}/>
-                      ))}
-                    </div>
-                  )}
+                  <MomentThumbnails post={post} assetsRevision={assetsRevision}/>
                   {!data.pendingThumbnails&&post.image_count>(post.thumbnails?.length||0)&&(
                     <p className="text-xs text-muted-foreground">
                       {data.thumbnailError?'缩略图加载失败，请重新打开备份。':'备份中部分图片缺失或仍处于加密状态。'}

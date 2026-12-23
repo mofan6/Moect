@@ -10,6 +10,10 @@ export default defineConfig({
     name: 'moect-icons',
     apply: 'build',
     generateBundle() {
+      // The standalone HTML exporter uses the same renderer as the desktop view.
+      for (const file of ['report.js', 'report.css']) {
+        this.emitFile({type:'asset', fileName:'annual/'+file, source:readFileSync(new URL('./src/annual/'+file, import.meta.url))})
+      }
       this.emitFile({type: 'asset', fileName:'icon.svg', source:readFileSync(new URL('../ui/icon.svg', import.meta.url))})
     },
   }],

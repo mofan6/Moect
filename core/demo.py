@@ -26,7 +26,7 @@ class DemoArchive:
                      last_time=base-i*2700, sort_time=base-i*2700, has_messages=True,
                      unread=0, initial=a) for i, (u, n, t, s, a) in enumerate(SESSIONS)]
 
-    def messages(self, session, options=None, descending=False, before=None, cancel=None, on_scan=None, *, for_export=False):
+    def messages(self, session, options=None, descending=False, before=None, cancel=None, on_scan=None, *, for_export=False, for_stats=False):
         options = options or {}
         base = int(datetime(2026, 10, 30, 10, 10, tzinfo=WECHAT_TIME_ZONE).timestamp())
         text = [

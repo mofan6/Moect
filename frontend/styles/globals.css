@@ -445,28 +445,82 @@ html.qce-inter body {
   .batch-selection-slot, .selection-checkbox-mark, .selection-checkbox-mark svg { transition: none; }
 }
 
-.export-date-segment moect-date-range::part(trigger),
-.export-date-segment moect-date-range::part(trigger):hover {
-  height: 30px;
-  padding: 0 20px;
+.segment-viewport {
+  display: inline-block;
+  vertical-align: middle;
+  max-width: min(100%, 36rem);
+  overflow-x: auto;
+}
+.segments {
+  --lift: cubic-bezier(.2,.86,.24,1.16);
+  --segment-min: 74px;
+  --segment-height: 30px;
+  --segment-radius: 99px;
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(var(--segment-min), 1fr);
+  min-width: min-content;
+  overflow: clip;
+  padding: 4px;
+  border-radius: var(--segment-radius);
+  background: color-mix(in srgb, var(--primary) 7%, var(--card));
+}
+/* One grid cell moves with the selection, without measuring the animated dialog. */
+.segments::before {
+  content: "";
+  position: absolute;
+  grid-area: 1 / 1 / 2 / 2;
+  inset: 0;
+  z-index: -1;
+  border-radius: calc(var(--segment-radius) - 4px);
+  background: var(--card);
+  box-shadow: 0 1px 6px #151b2314;
+  transform: translateX(calc(var(--segment-index) * 100%));
+  transition: transform .32s var(--lift);
+}
+.segments > button, .segments moect-date-range::part(trigger) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  height: var(--segment-height);
+  min-height: 0;
+  padding: 0 8px;
   border: 0;
-  background-color: transparent;
+  border-radius: calc(var(--segment-radius) - 4px);
+  background: transparent;
   box-shadow: none;
   color: var(--muted-foreground);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color .18s, transform .24s var(--lift), color .18s;
 }
-.export-date-segment moect-date-range::part(trigger):hover {
-  color: var(--foreground);
+.segments > button[aria-pressed=true], .segments moect-date-range[pressed=true]::part(trigger) { color: var(--primary); }
+.segments > button:enabled:hover, .segments moect-date-range:not([disabled])::part(trigger):hover {
+  transform: translateY(-1px);
 }
-.export-date-segment moect-date-range[pressed="true"]::part(trigger) {
-  background-color: #fff;
-  color: var(--foreground);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 6%);
+.segments > button[aria-pressed=false]:enabled:hover, .segments moect-date-range[pressed=false]:not([disabled])::part(trigger):hover {
+  background: color-mix(in srgb, var(--primary) 14%, var(--card));
 }
-.dark .export-date-segment moect-date-range[pressed="true"]::part(trigger) {
-  background-color: rgb(255 255 255 / 10%);
-}
-.export-date-segment moect-date-range::part(trigger-chevron) {
-  display: none;
+.segments > button:enabled:active, .segments moect-date-range:not([disabled])::part(trigger):active { transform: scale(.965); }
+.segments > button:disabled, .segments moect-date-range[disabled]::part(trigger) { opacity: .55; cursor: default; }
+.segments > button:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.segments moect-date-range { display: block; width: 100%; }
+.segments moect-date-range::part(trigger-chevron) { display: none; }
+.segment-viewport[slot=mode] > .segments { --segment-min: 106px; --segment-height: 32px; }
+.segment-viewport.formats > .segments { --segment-min: 52px; }
+.segment-viewport.formats > .segments > button { padding-inline: 3px; }
+.segment-viewport.period > .segments { --segment-min: 96px; }
+.segment-viewport.incremental > .segments { --segment-height: 54px; --segment-radius: 16px; }
+.segment-viewport.incremental > .segments > button { flex-direction: column; gap: 0; }
+@media (prefers-reduced-motion: reduce) {
+  .segments::before, .segments > button, .segments moect-date-range::part(trigger) { transition: none; }
 }
 
 .batch-selection-surface {
@@ -490,9 +544,9 @@ html.qce-inter body {
 .settings-card-heading .theme-toggle-icon{width:18px;height:18px}
 .settings-path{min-width:140px;max-width:100%;height:36px;padding:0 14px;border:1px solid var(--border);border-radius:12px;background:var(--muted);font-size:13px;outline:none}
 .accent-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-.accent-choice{display:flex;align-items:center;justify-content:center;gap:9px;min-height:48px;padding:10px;border:1px solid var(--border);border-radius:12px;font-size:13px;transition:background .18s,border-color .18s}
+.accent-choice{display:flex;align-items:center;justify-content:center;gap:9px;min-height:48px;padding:7px 10px;border:1px solid var(--border);border-radius:12px;font-size:13px;transition:background .18s,border-color .18s}
 .accent-choice:hover{background:var(--accent)}.accent-choice[aria-pressed=true]{background:color-mix(in srgb,var(--primary) 7%,var(--card));border-color:color-mix(in srgb,var(--primary) 45%,var(--border))}
-.accent-swatch{width:25px;height:25px;flex-shrink:0;border-radius:50%;display:grid;place-items:center;color:white}
+.accent-swatch{width:40px;height:32px;flex-shrink:0;border-radius:inherit;display:grid;place-items:center;color:white}
 .settings-help{grid-column:1/-1}.storage-summary{grid-template-columns:minmax(0,1fr);overflow-wrap:anywhere}
 .storage-limit{padding:16px 0 4px;border-top:1px solid var(--border)}
 .storage-limit input[type=range]{appearance:none;display:block;width:100%;height:18px;margin:0;background:transparent;cursor:pointer}

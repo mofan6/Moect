@@ -773,7 +773,7 @@ class Wx4Data:
             out = out[-limit:] if ascending else out[:limit]
         return out
 
-    def message_fields(self, r, id2name, session, shard, *, for_export=True) -> dict:
+    def message_fields(self, r, id2name, session, shard, *, for_export=True, for_stats=False) -> dict:
         """Parse identities and media references without resolving display names or avatars."""
         raw_type = r["local_type"]
         mtype = normalize_local_type(raw_type)
@@ -813,12 +813,16 @@ class Wx4Data:
             "content": content,
             "session": session,
         }
+        if for_stats and not (sender and self.wxid):
+            msg["is_sender"] = None
         # Plain text has no attachments to resolve. Keep the reader/preview metadata intact.
-        if for_export and mtype == 1 and '<' not in content:
+        if for_export and mtype == 1 and (for_stats or '<' not in content):
             msg.update(self._describe(msg, None))
             return msg
         root = _xml(content)
         msg.update(self._describe(msg, root))
+        if for_stats:
+            return msg
         msg['_media'] = self._media_hints(root)
         # Keep source references internal. Binary protobuf fields often contain
         # ASCII hashes/relative filenames which are lost by hex-only matching.

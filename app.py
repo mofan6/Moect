@@ -3,10 +3,15 @@ import argparse
 import json
 import os
 import sys
+
+if __name__ == '__main__' and getattr(sys, 'frozen', False):
+    from multiprocessing import freeze_support
+    freeze_support()
+
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QUrl, Signal as pyqtSignal, Slot as pyqtSlot, QTimer, QEvent
+from PySide6.QtCore import QObject, QProcess, Qt, QUrl, Signal as pyqtSignal, Slot as pyqtSlot, QTimer, QEvent
 from PySide6.QtGui import QDesktopServices, QIcon, QOpenGLContext
 from PySide6.QtWidgets import QApplication, QMainWindow, QFileDialog, QMessageBox
 from PySide6.QtWebChannel import QWebChannel
@@ -83,6 +88,26 @@ class Bridge(QObject):
     def send(self, request_id, result=None, error=None):
         self.response.emit(json.dumps({'id':request_id,'result':result,'error':error}, ensure_ascii=False))
 
+    def reveal_file(self, request_id, target):
+        # FileManager1 selects the file. Minimal desktops may only open directories.
+        process = QProcess(self)
+
+        def done(code):
+            process.deleteLater()
+            if code:
+                try:
+                    open_url(QUrl.fromLocalFile(str(target.parent)))
+                except ValueError as exc:
+                    self.send(request_id, error=str(exc))
+                    return
+            self.send(request_id, {'ok':True})
+
+        process.finished.connect(done)
+        process.errorOccurred.connect(lambda error: done(1) if error == QProcess.ProcessError.FailedToStart else None)
+        process.start('dbus-send', ['--session', '--print-reply', '--reply-timeout=3000',
+                      '--dest=org.freedesktop.FileManager1', '/org/freedesktop/FileManager1',
+                      'org.freedesktop.FileManager1.ShowItems', 'array:string:' + target.as_uri(), 'string:'])
+
     @pyqtSlot(str)
     def request(self, raw):
         request_id = ''
@@ -107,7 +132,16 @@ class Bridge(QObject):
                 elif action!='window_state':raise ValueError('不支持的窗口操作')
                 self.send(request_id,{'maximized':self.window.isMaximized()});return
             folder = None
-            if action in FOLDER_ACTIONS:
+            if action == 'plugin_import':
+                if payload.get('kind') == 'folder':
+                    source = QFileDialog.getExistingDirectory(self.window, '选择解压后的插件文件夹')
+                else:
+                    source, _ = QFileDialog.getOpenFileName(self.window, '导入插件压缩包', '', 'Moect 插件 (*.zip)')
+                if not source:
+                    self.send(request_id, {'cancelled': True})
+                    return
+                folder = source
+            elif action in FOLDER_ACTIONS:
                 folder = QFileDialog.getExistingDirectory(self.window, FOLDER_ACTIONS[action])
                 if not folder:
                     self.send(request_id, {'cancelled':True})
@@ -118,7 +152,10 @@ class Bridge(QObject):
                     target.mkdir(parents=True, exist_ok=True)
                 else:
                     target = self.service.task_file(payload.get('id'))
-                    if action == 'open_task_folder' or target.suffix == '.db':
+                    if action == 'open_task_folder':
+                        self.reveal_file(request_id, target)
+                        return
+                    if target.suffix == '.db':
                         target = target.parent
                 open_url(QUrl.fromLocalFile(str(target)))
                 self.send(request_id, {'ok':True})
@@ -141,7 +178,9 @@ class Bridge(QObject):
         # Only the native chooser can supply paths, never the JS payload.
         try:
             svc = self.service
-            if action == 'choose_archive':
+            if action == 'plugin_import':
+                result = svc.plugins.import_path(folder)
+            elif action == 'choose_archive':
                 result = self.picker.inspect(folder)
             elif action == 'open_backup':
                 result = self.picker.load(svc, payload)

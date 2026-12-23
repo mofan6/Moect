@@ -128,6 +128,8 @@ def readable_text(msg,markdown=False,path_format=None):
         text=''
     url = extra.get('url')
     kind = msg.get('kind')
+    if kind == 'voice' and extra.get('voice_transcript_source'):
+        text = '[语音转写] ' + text
     if kind in ('link', 'miniprogram'):
         details = [extra.get('description')]
         if isinstance(url, str) and url.lower().startswith(('https://', 'http://')):
@@ -262,7 +264,7 @@ def materialize_forward(msg,folder,template,exported_at,cancel, *, partial=False
 
 
 def export_session(archive, session, options, folder, viewer_assets, progress, cancel, status=None,
-                   scan_progress=None, *, batch=False, batch_media=None, update=None):
+                   scan_progress=None, *, batch=False, batch_media=None, update=None, transcribe=None):
     fmt = options.get('format', 'html')
     if fmt not in FORMATS:
         raise ValueError('不支持的导出格式')
@@ -290,7 +292,8 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
         if hasattr(archive, 'data'):
             resources = ResourceStore(archive.data, session['username'], out, cancel, status, preferences,
                                       remote_media=preferences['allow_remote_media'], batch_media=batch_media,
-                                      write=write, media_folder='media' if fmt=='sqlite' else 'resources')
+                                      write=write, media_folder='media' if fmt=='sqlite' else 'resources',
+                                      transcribe=transcribe)
             stack.callback(resources.close)
 
         def repair_history(render_forward=None):
@@ -333,7 +336,8 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
         # record is released immediately after writing. HTML rotates bounded chunks.
         if fmt == 'sqlite':
             path = out/ARCHIVE_NAME
-            count = write_sqlite_session(path, session, records(), readable_text, progress, cancel, partial_notice=notice)
+            count = write_sqlite_session(path, session, records(), readable_text, progress, cancel,
+                                         partial_notice=notice, voice_text_only=preferences.get('voice_transcription') == 'text')
         elif fmt in incremental_json.FORMATS:
             path = folder / (update.path.name if prefix else stem + '.' + fmt)
             media_prefix = prefix or out.name + '/'

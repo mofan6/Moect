@@ -8,6 +8,7 @@ import {Button} from '@/components/ui/button'
 import {Badge} from '@/components/ui/badge'
 import {Progress} from '@/components/ui/progress'
 import {Tooltip,TooltipContent,TooltipTrigger} from '@/components/ui/tooltip'
+import {MomentImageDetails} from './MomentImageDetails'
 import {call} from './native'
 
 export const TASK_PROGRESS_MS=400
@@ -20,19 +21,17 @@ type ProgressPage = {rows:SessionProgress[]; total:number; limit:number}
 
 type ResourceSummary = Partial<Record<'available'|'missing'|'encrypted'|'unsupported'|'corrupt',number>>
 
-function ResourceStatusHint({summary}:{summary:ResourceSummary}){
- const {available=0,missing=0,encrypted=0,unsupported=0,corrupt=0}=summary
- if (!missing && !encrypted && !unsupported && !corrupt) return null
+function ResourceStatusHint({monthId,summary}:{monthId?:string;summary?:ResourceSummary}){
+ const {available=0,missing=0,encrypted=0,unsupported=0,corrupt=0}=summary??{}
+ const issue=!!(missing||encrypted||unsupported||corrupt)
+ if (!issue&&!monthId) return null
  const counts = [['缺失',missing],['加密',encrypted],['格式不支持',unsupported],['校验失败',corrupt]] as const
- return <Tooltip>
-  <TooltipTrigger asChild>
-   <button type="button" aria-label="资源导出详情"
-    className="inline-grid size-5 shrink-0 cursor-help place-items-center rounded-full text-amber-700 hover:bg-amber-500/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-600 dark:text-amber-400">
-    <CircleHelp aria-hidden="true" className="size-4"/>
-   </button>
-  </TooltipTrigger>
-  <TooltipContent frosted showArrow={false} side="top" sideOffset={8} collisionPadding={12}
-   className="task-resource-popover w-80 max-w-[calc(100vw-2rem)] px-3.5 py-3">
+ const trigger=<button type="button" aria-label={summary?'资源导出详情':'朋友圈图片缓存'}
+   className={'inline-grid size-5 shrink-0 place-items-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 '+
+    (monthId?'cursor-pointer ':'cursor-help ')+(issue?'text-amber-700 hover:bg-amber-500/10 focus-visible:outline-amber-600 dark:text-amber-400':'text-primary hover:bg-primary/10 focus-visible:outline-primary')}>
+   <CircleHelp aria-hidden="true" className="size-4"/>
+ </button>
+ const details=summary?<>
    <p className="text-[13px] font-semibold">已导出 {available.toLocaleString()} 个资源</p>
    <dl className="mt-2 grid grid-cols-2 gap-x-5 gap-y-1.5">
     {counts.map(([label,count])=><div key={label} className="flex justify-between gap-2">
@@ -40,12 +39,19 @@ function ResourceStatusHint({summary}:{summary:ResourceSummary}){
      <dd className={'tabular-nums '+(count?'font-medium text-amber-700 dark:text-amber-400':'text-muted-foreground')}>{count.toLocaleString()}</dd>
     </div>)}
    </dl>
-   <div className="mt-2.5 space-y-1.5 border-t border-border pt-2 text-muted-foreground leading-relaxed">
+   {issue&&<div className="mt-2.5 space-y-1.5 border-t border-border pt-2 text-muted-foreground leading-relaxed">
     {!!missing&&<p>备份中缺少部分资源，请确认原文件和数据库位于同一份备份中。</p>}
     {!!encrypted&&<p>部分附件仍处于加密状态，需使用包含可读原件的备份。</p>}
     {!!unsupported&&<p>如已保留原文件，可以用支持该格式的软件打开。</p>}
     {!!corrupt&&<p>请检查备份中的附件是否完整。</p>}
-   </div>
+   </div>}
+ </>:<p className="text-[13px] font-semibold">朋友圈图片缓存</p>
+ if(monthId)return <MomentImageDetails key={monthId} id={monthId} trigger={trigger}>{details}</MomentImageDetails>
+ return <Tooltip>
+  <TooltipTrigger asChild>{trigger}</TooltipTrigger>
+  <TooltipContent frosted showArrow={false} side="top" sideOffset={8} collisionPadding={12}
+   className="task-resource-popover w-80 max-w-[calc(100vw-2rem)] px-3.5 py-3">
+   {details}
   </TooltipContent>
  </Tooltip>
 }
@@ -111,9 +117,10 @@ const taskAction = {size:'sm', variant:'ghost', className:'h-8 w-8 rounded-full 
 export function TaskRow({task:t,compact=false,onAction,onDelete,onIncremental}:{task:any,compact?:boolean,onAction:(action:string,id:string)=>void,onDelete:(task:any)=>void,onIncremental?:OpenIncremental}){
  const [expanded,setExpanded]=useState(false)
  const panelId='batch-progress-'+t.id
- const unit=t.category==='stickers'?'张表情':t.category==='moments'?'条朋友圈':t.category==='favorites'?'条收藏':compact?'条':'条消息'
+ const unit=t.category==='annual'?'份年报':t.category==='stickers'?'张表情':t.category==='moments'?'条朋友圈':t.category==='favorites'?'条收藏':compact?'条':'条消息'
  const openLabel=t.format==='sqlite'?(t.compressed?'打开压缩包':'打开归档文件夹'):'打开导出文件'
  const summary=t.resource_summary
+ const monthId=t.has_moment_months&&(t.kind==='export'||t.kind==='refresh_assets')?t.id:undefined
  const badge=<Badge className={`text-[11px] px-1.5 py-0 rounded-full border-0 ${t.status==='completed'?'text-green-700 bg-green-50 dark:text-green-300 dark:bg-green-950/40':active(t.status)?'text-blue-700 bg-blue-50 dark:text-blue-300 dark:bg-blue-950/40':t.status==='failed'?'text-red-700 bg-red-50 dark:text-red-300 dark:bg-red-950/40':'text-zinc-700 bg-zinc-100 dark:text-zinc-300 dark:bg-zinc-800'}`}>{names[t.status]}</Badge>
  const metadata=<>
   <span>{t.format==='stickers'?'表情包':t.format==='moments'?'朋友圈':t.format==='favorites'?'收藏':t.format==='sqlite'?'SQLite':t.format?.toUpperCase()}</span>
@@ -138,7 +145,7 @@ export function TaskRow({task:t,compact=false,onAction,onDelete,onIncremental}:{
    </Popover.Portal>
   </Popover.Root>}
   {summary?.skipped>0&&<span title="按导出设置主动跳过，未计为资源错误">已跳过 {summary.skipped} 项资源</span>}
-  {t.kind==='export'&&t.status==='completed'&&summary&&<ResourceStatusHint summary={summary}/>}
+  {t.status==='completed'&&(monthId||t.kind==='export'&&summary)&&<ResourceStatusHint monthId={monthId} summary={t.kind==='export'?summary:undefined}/>}
  </>
  return <div>
  <div className={compact?'flex items-center justify-between px-4 py-3 hover:bg-black/[0.02] dark:hover:bg-white/[0.02] transition-colors':'flex items-center justify-between px-4 py-3.5 text-sm rounded-lg hover:bg-black/[0.03] dark:hover:bg-white/[0.03] transition-colors group'}>

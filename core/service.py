@@ -18,6 +18,7 @@ from pathlib import Path
 from dataclasses import dataclass
 from functools import cached_property
 
+from .annual import AnnualReports, MAX_POSTER_URL
 from .data import Archive, validate_root
 from .demo import DemoArchive
 from .exporting import FORMATS, export_index, export_session, clean, export_folder_name, safe_name, time_span, unused_folder
@@ -29,7 +30,7 @@ from .version import VERSION,APP_NAME,TUTORIAL_REVISION
 from .paths import app_data_root, atomic_write_bytes
 from .config_file import ConfigFile
 from .export_options import export_preferences,is_system_message
-from .themes import ACCENT_IDS,palette,accent_choices
+from .themes import ACCENTS,palette,accent_choices
 from .archive_packaging import archive_files, public_options, update_options, export_options, package_folder, folder_sizes
 from .online import OnlineChannel, github_check
 from .streaming import run_export_workers
@@ -67,6 +68,11 @@ class MomentPage:
 
 
 def check_request_size(action, payload):
+    if action == 'annual_save':
+        png = payload.get('png')
+        if not isinstance(png, str) or len(png) > MAX_POSTER_URL:
+            raise ValueError('年报海报格式或大小无效，请重新生成。')
+        payload = {key:value for key,value in payload.items() if key != 'png'}
     # Selection lists are checked against the active snapshot by the corresponding service.
     if action in ('export', 'set_sessions_hidden'):
         unbounded = ('sessions',)
@@ -80,7 +86,8 @@ def check_request_size(action, payload):
         raise ValueError('请求过大')
 
 
-HELP_FLAGS = {
+BOOLEAN_SETTINGS = {
+    'annual_enabled': '年报启用选项无效',
     'storage_limit_help_hidden': '缓存说明显示选项无效',
     'moments_timeline_help_hidden': '公共朋友圈说明显示选项无效',
     'favorites_help_hidden': '收藏说明显示选项无效',
@@ -140,7 +147,7 @@ SESSION_PREFERENCES = {'hidden_sessions':session_scope, 'last_export_selections'
 
 def task_category(task):
     category=task.get('category') or task.get('format')
-    if category in ('moments','stickers','favorites'):return category
+    if category in ('moments','stickers','favorites','annual'):return category
     return 'sessions' if task.get('kind') in ('export','connect') else 'other'
 
 
@@ -293,8 +300,7 @@ class Service:
         self._demo_previous = None
         try:self.config['session_sort']=session_sort(self.config.get('session_sort'))
         except ValueError:self.config['session_sort']={'field':'lastActivity','order':'desc'}
-        if not isinstance(self.config.get('accent'),str) or self.config['accent'] not in ACCENT_IDS:self.config['accent']='violet'
-        for key in HELP_FLAGS:
+        for key in BOOLEAN_SETTINGS:
             self.config[key] = self.config.get(key) is True
         seen=self.config.get('tutorials_seen')
         self.config['tutorials_seen']={kind:seen.get(kind,'') if isinstance(seen,dict) and isinstance(seen.get(kind),str) else ''
@@ -302,13 +308,27 @@ class Service:
         self.config.pop('asset_tutorials',None)
         self.config.pop('app_onboarding_seen',None)
         self.online=OnlineChannel(self)
+        from .plugins import Plugins
+        self.plugins = Plugins(self)
+        self.annual = AnnualReports(self)
+        if not self._valid_accent(self.config.get('accent')):
+            self.config['accent'] = 'violet'
         if self._startup_storage_limit or self._storage_history_pending:
             self._schedule_storage_check(10)
 
-    def appearance(self):return palette(self.config['theme'],self.config['accent'])
+    def _valid_accent(self, accent):
+        return any(row[0] == accent for row in ACCENTS + self.plugins.accents())
+
+    def appearance(self):
+        return palette(self.config['theme'], self.config['accent'], self.plugins.accents())
 
     def export_theme(self):
-        with self.lock:return {'mode':self.config['theme'],'accent':self.config['accent']}
+        with self.lock:
+            result = {'mode':self.config['theme'], 'accent':self.config['accent']}
+            for key, _, light, dark in self.plugins.accents():
+                if key == result['accent']:
+                    result['colors'] = [light, dark]
+            return result
 
     def _save_changes(self, **changes):
         """Caller holds self.lock. Publish related fields together or keep the old state."""
@@ -406,17 +426,17 @@ class Service:
             scope = session_scope(lib)
             hidden = self.config['hidden_sessions']
             return {'version':VERSION, 'theme':self.config['theme'],
-                    'online':self.online.status(),
+                    'online':self.online.status(), 'plugins':self.plugins.snapshot(),
                     'session_sort':dict(self.config['session_sort']),
                     'session_scope':scope, 'hidden_session_count':len(hidden.get(scope, ())),
                     'hide_help_seen':scope in hidden,
                     'last_export_available':any(self._previous_sessions(scope)),
-                    'accent':self.config['accent'],'accents':accent_choices(),'appearance':self.appearance(),
+                    'accent':self.config['accent'],'accents':accent_choices(self.plugins.accents()),'appearance':self.appearance(),
                     'export_dir':self.config['export_dir'],
                     'archive_options':public_options(self.config.get('archive_options')),
                     'storage_dir':str(self.storage_root),'storage_warning':self.storage_warning,'storage_busy':self._maintenance,
                     'storage_limit_gb':self.config['storage_limit_gb'],
-                    **{key:self.config[key] for key in HELP_FLAGS},
+                    **{key:self.config[key] for key in BOOLEAN_SETTINGS},
                     'library':dict(name=lib.get('profile',{}).get('name') or lib['name'],
                                    partial_shards=len(lib.get('excluded_shards', ())),
                                    profile=lib.get('profile',{}),demo=lib.get('demo', False),
@@ -459,7 +479,9 @@ class Service:
 
     @staticmethod
     def public_task(t):
-        result={k:v for k,v in t.items() if k not in ('folder','files','session_progress','session_scope','finished_at')}
+        result={k:v for k,v in t.items() if k not in ('folder','files','moment_months','session_progress','session_scope','finished_at')}
+        if t.get('moment_months') and t['status']=='completed':
+            result['has_moment_months'] = True
         if t.get('session_progress'):
             result['has_session_progress'] = True
         result['category']=task_category(t)
@@ -497,6 +519,13 @@ class Service:
                     stats['successfulExportCount'] += 1
                     stats['lastSuccessfulExportAt'] = max(stats['lastSuccessfulExportAt'], task.get('finished_at', 0))
         return result
+
+    def task_moment_months(self, job_id):
+        with self.lock:
+            task = next((t for t in self.config['tasks'] if t['id'] == job_id and t['status'] == 'completed'), None)
+            if task is None:
+                raise ValueError('任务不存在或尚未完成。')
+            return task.get('moment_months', [])
 
     def task_session_progress(self, payload):
         job_id = payload.get('id')
@@ -540,7 +569,7 @@ class Service:
             if self._closed:raise ValueError('软件正在退出，请稍候。')
             if self._maintenance and kind not in ('storage_migrate', 'storage_cleanup'):
                 raise ValueError('正在整理缓存位置，请等待存储任务完成。')
-            if self.storage_warning and kind == 'export':
+            if self.storage_warning and fields.get('status') != 'completed' and kind == 'export':
                 raise ValueError(self.storage_warning)
             if kind != 'export' and sum(t['kind'] != 'export' and t['status'] in ('queued','running') for t in self.config['tasks']) >= 10:
                 raise ValueError('任务队列已满，请等待当前任务完成。')
@@ -549,7 +578,8 @@ class Service:
                        demo=bool(self.library and self.library.get('demo')))
             self._update(job, **fields)
             self.config['tasks'].append(job)
-            self.events[job['id']] = threading.Event()
+            if job['status'] in ('queued', 'running'):
+                self.events[job['id']] = threading.Event()
             if packaging is not None:
                 previous = self.config.get('archive_options')
                 self.config['archive_options'] = packaging
@@ -948,6 +978,8 @@ class Service:
                              total=row[direction], repair_total=len(row['repairs']))
                         for row in selected]
             details = dict(session_progress=children) if batch else dict(session=selected[0]['manifest']['session'])
+            if any(row['manifest']['export_options'].get('voice_transcription') for row in selected):
+                details['plugin'] = self.plugins.require_voice()
             job = self._new_job('export', title, format=fmt, session_total=len(selected),
                                 folder=str(entry.parent), session_scope=plan['account'], **details)
 
@@ -1004,14 +1036,16 @@ class Service:
                 folder.mkdir()
                 with closing(self.archive(library, identity_from=identities)) as archive:
                     result = export_session(archive, session, options, folder, self.assets, lambda _: check(), check,
-                                            scan_progress=progress, batch=batch, batch_media=media, update=tracker)
+                                            scan_progress=progress, batch=batch, batch_media=media, update=tracker,
+                                            transcribe=transcribe)
                 if tracker.source.checkpoint() != row['source'].checkpoint(mode) or result['count'] != row[direction]:
                     raise ValueError(incremental.STALE)
                 row['manifest'] = tracker.manifest
                 self._update(child, status='completed')
                 return row, folder/'data', tracker.group
 
-            with tempfile.TemporaryDirectory(dir=entry.parent, prefix='.moect-', ignore_cleanup_errors=True) as temp:
+            with (self.plugins.transcription(job, check) as transcribe,
+                  tempfile.TemporaryDirectory(dir=entry.parent, prefix='.moect-', ignore_cleanup_errors=True) as temp):
                 if len(selected) > 1:
                     with self.read_archive(library) as shared, tempfile.TemporaryDirectory(prefix='moect-batch-media-') as scratch:
                         identities, media = shared.data, BatchMediaIndex(scratch)
@@ -1095,6 +1129,8 @@ class Service:
             children = [dict(name=s['display'], session=s['username'], status='queued', scanned=0, count=0, total=None)
                         for s in sessions] if batch else []
             details = dict(session_progress=children) if batch else dict(session=sessions[0]['username'])
+            if options.get('voice_transcription'):
+                details['plugin'] = self.plugins.require_voice()
             if partial:
                 details['partial_shards'] = partial
                 details['partial_database'] = any(Path(p).name=='session.db' or p in library.get('message_files', ())
@@ -1180,7 +1216,8 @@ class Service:
 
                         record = export_session(archive, session, options, child, self.assets, lambda _: check(), check,
                                                 status=resource_status, scan_progress=scan_progress, batch=batch,
-                                                batch_media=batch_media, update=incremental.ArchiveUpdate(account) if account else None)
+                                                batch_media=batch_media, update=incremental.ArchiveUpdate(account) if account else None,
+                                                transcribe=transcribe)
                     return index, record
                 except (ValueError, sqlite3.Error):
                     if not batch:
@@ -1191,6 +1228,7 @@ class Service:
 
             try:
                 with ExitStack() as handles:
+                    transcribe = handles.enter_context(self.plugins.transcription(job, check))
                     if batch:
                         self._update(job, progress=2, detail='正在统计待扫描的消息…')
                         with self.read_archive(library) as archive:
@@ -1465,23 +1503,34 @@ class Service:
             output=Path(self.config['export_dir']).resolve()
             storage.check_backup_destination(output, library)
             self._assets_revision(revision)
-            job = self._new_job('export', title, packaging=packaging, category=kind, format=kind, demo=False)
+            details = {}
+            if kind == 'favorites' and export_preferences(options).get('voice_transcription'):
+                details.update(plugin=self.plugins.require_voice(), session_scope=session_scope(library))
+            job = self._new_job('export', title, packaging=packaging, category=kind, format=kind, demo=False, **details)
         folder_name=export_folder_name(profile['name']+'_'+label,(selection['author_id'] if selection else '') or profile['wxid'])
         def work():
             staging=output/('.partial_'+job['id']);staging.mkdir(parents=True,exist_ok=False)
             archive=None
             try:
                 archive=self.archive(library)
-                def progress(count,total):
+                def check():
                     self._check(job)
+                def progress(count,total):
+                    check()
                     percent=5+83*count//total if total else 5
                     self._update(job,count=count,progress=max(job['progress'],min(88,percent)),
                                  detail='正在导出%s · %s%s'%(label,count,('/'+str(total)) if total else ''))
-                exporter={'stickers':export_stickers,'moments':export_moments,'favorites':export_favorites}[kind]
-                result=exporter(archive,library,options,staging,self.assets,progress,lambda:self._check(job),lambda msg:self._update(job,detail=msg))
-                self._check(job)
+                args = (archive, library, options, staging, self.assets, progress, check, lambda msg: self._update(job, detail=msg))
+                if kind == 'favorites':
+                    with self.plugins.transcription(job, check) as transcribe:
+                        result = export_favorites(*args, transcribe=transcribe)
+                else:
+                    result = (export_stickers if kind == 'stickers' else export_moments)(*args)
+                check()
                 self._update(job,progress=92,detail='正在整理导出文件…')
                 folder,sizes=self._finish_export_files(job,result,staging,output,folder_name,packaging,password,source_bytes)
+                if kind == 'moments':
+                    self._update(job, moment_months=result.pop('moment_months', []))
                 self._update(job,folder=str(folder),files=[result],count=result['count'],resource_summary=result['resource_summary'],
                              size_info=sizes,compressed=bool(packaging.get('zip')),encrypted=bool(packaging.get('encrypt')),
                              start_time=result.get('start_time'),end_time=result.get('end_time'),
@@ -1502,7 +1551,7 @@ class Service:
     def delete_tasks(self,payload):
         """Remove history only. Active jobs and every exported file stay intact."""
         category=payload.get('category','all')
-        if category not in ('all','sessions','moments','stickers','favorites'):raise ValueError('任务分类无效')
+        if category not in ('all','sessions','moments','stickers','favorites','annual'):raise ValueError('任务分类无效')
         clear=payload.get('clear',False);ids=payload.get('ids')
         if not isinstance(clear,bool) or clear and ids is not None:raise ValueError('清理任务选项无效')
         if not clear and (not isinstance(ids,list) or not ids or len(ids)>80 or any(not isinstance(v,str) for v in ids)):
@@ -1534,10 +1583,10 @@ class Service:
         raise ValueError('导出目录不存在或任务尚未完成')
 
     def settings(self, payload):
-        changes = {key:payload[key] for key in HELP_FLAGS if key in payload}
+        changes = {key:payload[key] for key in BOOLEAN_SETTINGS if key in payload}
         for key, value in changes.items():
             if type(value) is not bool:
-                raise ValueError(HELP_FLAGS[key])
+                raise ValueError(BOOLEAN_SETTINGS[key])
         if 'session_sort' in payload:
             changes['session_sort'] = session_sort(payload['session_sort'])
         if 'storage_limit_gb' in payload:
@@ -1548,12 +1597,14 @@ class Service:
             changes['theme'] = payload['theme']
         accent = payload.get('accent')
         if accent is not None:
-            if not isinstance(accent, str) or accent not in ACCENT_IDS:
+            if not self._valid_accent(accent):
                 raise ValueError('主题色不受支持')
             changes['accent'] = accent
         with self.lock:
             if any(self.config[key] != value for key, value in changes.items()):
                 self._save_changes(**changes)
+                if changes.get('annual_enabled') is False:
+                    self.annual.disable()
         return self.state()
 
     def archive_preferences(self, payload):
@@ -1650,6 +1701,8 @@ class Service:
             configured = self.config.get('storage_dir') or self.root
             roots = [self.storage_root, self.root.resolve(), Path(configured).absolute(),
                      *(Path(value) for value in self.config['storage_history'] if Path(value).is_absolute())]
+            if path.is_relative_to(self.plugins.root):
+                raise ValueError('请将导出文件保存到插件目录之外。')
             if any(path.is_relative_to(root/name) for root in roots for name in storage.MANAGED):
                 raise ValueError('请选择缓存目录之外的文件夹来保存导出文件。')
             storage.check_backup_destination(path, self.library)
@@ -1712,7 +1765,12 @@ class Service:
             return {'seen':self.config['tutorials_seen'][kind] == TUTORIAL_REVISION}
 
     def call(self, action, payload):
+        if action == 'online_check' and payload.get('startup') is True:
+            self.plugins.start()
+        if action in ('plugin_install', 'plugin_cancel', 'plugin_toggle', 'plugin_uninstall', 'plugin_check', 'plugin_update'):
+            return self.plugins.perform(action, payload)
         handlers={'state':self.state, 'demo':self.demo, 'return_from_demo':self.return_from_demo,
+                  'task_moment_months':lambda:self.task_moment_months(payload.get('id')),
                   'task_session_progress':lambda:self.task_session_progress(payload),
                   'session_stats':lambda:self.session_stats(payload.get('scope')),
                   'preview_incremental':lambda:self.preview_incremental(payload.get('id'), request=payload.get('request')),
@@ -1721,6 +1779,11 @@ class Service:
                   'logout':self.logout,
                   'avatar':lambda:self.avatar(payload.get('url')),
                   'sessions':self.sessions, 'messages':lambda:self.messages(payload),
+                  'annual_options':lambda:self.annual.options(payload),
+                  'annual_report':lambda:self.annual.report(payload),
+                  'annual_cancel':lambda:self.annual.cancel(payload),
+                  'annual_save':lambda:self.annual.save(payload),
+                  'annual_export':lambda:self.annual.save(payload, html=True),
                   'hidden_sessions':lambda:self.hidden_sessions(payload.get('scope')),
                   'set_sessions_hidden':lambda:self.set_sessions_hidden(payload),
                   'qce_preview':lambda:self.qce_preview(payload),
@@ -1758,6 +1821,7 @@ class Service:
                 if self._storage_timer is not None:
                     self._storage_timer.cancel()
                     self._storage_timer = None
+                self.plugins.close()
                 self.online.close()
                 for event in self.events.values(): event.set()
                 self.pool.shutdown(wait=False,cancel_futures=True)

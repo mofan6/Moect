@@ -10,9 +10,10 @@ import {toast} from '@/components/ui/toast'
 import {ArchiveOptions,useArchivePreferences} from './ArchiveOptions'
 import {DismissibleHelp} from './DismissibleHelp'
 import {WeChatText} from './WeChatText'
+import {VoiceExportOptions,voiceExportOptions,type VoiceMode} from '@/components/ui/voice-export-options'
 import {call,sourceLabel} from './native'
 
-type Props={library:any;busy:boolean;helpHidden:boolean;onHideHelp:()=>Promise<void>;onConnect:()=>void;onExportQueued:()=>void;onOverlayChange:(open:boolean)=>void}
+type Props={library:any;busy:boolean;canTranscribe:boolean;helpHidden:boolean;onHideHelp:()=>Promise<void>;onConnect:()=>void;onExportQueued:()=>void;onOverlayChange:(open:boolean)=>void}
 const field='h-9 rounded-full bg-muted/60 px-3 text-[13px] border border-border outline-none min-w-0'
 
 function FavoriteBlocks({blocks}:{blocks:any[]}){
@@ -26,11 +27,12 @@ function FavoriteBlocks({blocks}:{blocks:any[]}){
   </div>)}</div>
 }
 
-export function FavoritesPage({library,busy,helpHidden,onHideHelp,onConnect,onExportQueued,onOverlayChange}:Props){
+export function FavoritesPage({library,busy,canTranscribe,helpHidden,onHideHelp,onConnect,onExportQueued,onOverlayChange}:Props){
   const packaging=useArchivePreferences(true)
   const [data,setData]=useState<any>(null),[loading,setLoading]=useState(false),[error,setError]=useState('')
   const [query,setQuery]=useState(''),[favoriteType,setType]=useState('all'),[start,setStart]=useState(''),[end,setEnd]=useState(''),[offset,setOffset]=useState(0)
   const [all,setAll]=useState(true),[chosen,setChosen]=useState(new Set<string>())
+  const [voiceMode,setVoiceMode]=useState<VoiceMode>('off')
   const [articles,setArticles]=useState(true),[submitting,setSubmitting]=useState(false)
   const [more,setMore]=useState(false),[saving,setSaving]=useState(false),[preview,setPreview]=useState<any>(null)
   const [previewId,setPreviewId]=useState(''),[previewError,setPreviewError]=useState('')
@@ -65,7 +67,8 @@ export function FavoritesPage({library,busy,helpHidden,onHideHelp,onConnect,onEx
     try{
       await packaging.flush()
       await call('export_account',{kind:'favorites',query,favoriteType,start,end,assetsRevision,selectedCount:selected,ids:all?null:[...chosen],exclude_ids:all?[...chosen]:[],
-        articles,archiveZip:packaging.zip,archiveEncrypt:packaging.encrypt,archivePassword:packaging.password||undefined})
+        ...(canTranscribe && voiceExportOptions(voiceMode)),
+        articles,archiveZip:packaging.zip,archiveEncrypt:packaging.encrypt,...(packaging.password?{archivePassword:packaging.password}:{})})
       onExportQueued()
     }catch(e){toast.error('无法创建导出任务',{description:(e as Error).message})}finally{setSubmitting(false)}
   }
@@ -101,6 +104,9 @@ export function FavoritesPage({library,busy,helpHidden,onHideHelp,onConnect,onEx
               <SelectionCheckbox label="保存公众号文章正文和图片（需要联网）" showLabel checked={articles} onCheckedChange={setArticles}/>
             </div>
           </div>
+          {canTranscribe&&<div className="space-y-2 border-t border-border pt-4">
+            <VoiceExportOptions value={voiceMode} onChange={setVoiceMode} disabled={submitting||busy}/>
+          </div>}
         </section>
         {error&&<p role="alert" className="text-sm text-destructive">{error}</p>}
         <div className="flex items-center gap-4 text-[13px]">

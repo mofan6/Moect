@@ -10,7 +10,7 @@ from pathlib import Path
 from .config_file import locked_file
 from .paths import is_link, is_link_stat, sqlite_stamp
 
-MANAGED = ('archives', 'media-cache', 'avatar-cache', 'previews', 'mcp-cache')
+MANAGED = ('archives', 'media-cache', 'avatar-cache', 'previews', 'mcp-cache', 'transcript-cache')
 LIMITS_GB = (1, 3, 5, 10, 20, 0)
 
 
@@ -312,6 +312,8 @@ def migrate(service, parent, job):
 def _migrate(service, parent, job):
     source = managed_root(service, service.storage_root)
     parent = Path(parent).resolve()
+    if parent.is_relative_to(service.root.resolve()/'plugins'):
+        raise ValueError('请将缓存保存在插件目录之外。')
     if service.storage_warning:
         raise ValueError('请先连接原缓存磁盘，再迁移缓存。')
     check = lambda: service._check(job)
@@ -466,7 +468,8 @@ def cleanup_locked(service, job, limit_bytes=None, total_bytes=None):
             continue
         root_protected = protected_paths(service, root)
         # Treat a database and all of its SQLite sidecars as a single eviction unit.
-        targets = [p for p in children(root/'mcp-cache') if re.fullmatch('[0-9a-f]{24}', p.name) and p.is_dir()]
+        targets = [p for cache in ('mcp-cache', 'transcript-cache') for p in children(root/cache)
+                   if re.fullmatch('[0-9a-f]{24}', p.name) and p.is_dir()]
         caches = [root/'previews', *(account/'downloads' for account in children(root/'media-cache'))]
         prune_avatars = limit_bytes is not None or root != service.storage_root
         if prune_avatars:

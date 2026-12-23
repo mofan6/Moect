@@ -6,7 +6,7 @@ import re
 import sqlite3
 from contextlib import ExitStack, closing
 from pathlib import Path
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, quoteattr
 
 from .export_options import is_system_message
 from .archive_packaging import archive_files
@@ -37,7 +37,7 @@ def message_table(username):
     return 'Msg_' + hashlib.md5(username.encode('utf-8'), usedforsecurity=False).hexdigest()
 
 
-def message_body(message, readable_text):
+def message_body(message, readable_text, *, voice_text_only=False):
     kind = message.get('kind')
     if is_system_message(message):
         return 10000, escape(message.get('text') or '')
@@ -46,9 +46,9 @@ def message_body(message, readable_text):
         candidates = [resource for resource in message.get('resources', ())
                       if resource.get('kind') == resource_kind and resource.get('status') == 'available']
         resource = next((item for item in candidates if item.get('role') == 'main'), candidates[0] if candidates else None)
-        if kind == 'emoji' and not resource:
-            return 1, readable_text(message)
         extra = message.get('extra') or {}
+        if not resource and (kind == 'emoji' or kind == 'voice' and (voice_text_only or extra.get('voice_transcript_source'))):
+            return 1, readable_text(message)
         fields = []
         if kind == 'file':
             name = extra.get('filename') or (resource or {}).get('name') or '文件'
@@ -56,8 +56,11 @@ def message_body(message, readable_text):
             fields.extend(('<type>6</type>', f'<title>{escape(name)}</title>'))
             if size is not None:
                 fields.append(f'<totallen>{escape(str(size))}</totallen>')
-        elif kind == 'voice' and extra.get('voice_length'):
-            fields.append(f'<voicelength>{escape(str(extra["voice_length"]))}</voicelength>')
+        elif kind == 'voice':
+            if extra.get('voice_length'):
+                fields.append(f'<voicelength>{escape(str(extra["voice_length"]))}</voicelength>')
+            if extra.get('voice_transcript_source'):
+                fields.append(f'<voicetrans transtext={quoteattr(message["text"])}/>')
         if resource:
             fields.append(f'<md5>{Path(resource["path"]).stem}</md5>')
         if notice := message.get('resource_notice'):
@@ -80,7 +83,7 @@ def embedded_links(message, body, readable_text):
     return list(zip(offsets, paths, strict=True))
 
 
-def write_sqlite_session(path, session, records, readable_text, progress, cancel, *, partial_notice=''):
+def write_sqlite_session(path, session, records, readable_text, progress, cancel, *, partial_notice='', voice_text_only=False):
     """A separate database per worker keeps SQLite writes independent."""
     username = session['username']
     table = message_table(username)
@@ -101,7 +104,7 @@ def write_sqlite_session(path, session, records, readable_text, progress, cancel
             if sender and sender not in senders:
                 db.execute('INSERT INTO contact VALUES (?, ?)', (sender, message.get('sender') or sender))
                 senders[sender] = db.execute('INSERT INTO Name2Id VALUES (?)', (sender,)).lastrowid
-            message_type, body = message_body(message, readable_text)
+            message_type, body = message_body(message, readable_text, voice_text_only=voice_text_only)
             if message_type == 1 and 'media/' in body:
                 references = embedded_links(message, body, readable_text)
                 if references:

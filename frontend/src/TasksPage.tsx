@@ -10,7 +10,7 @@ import {TaskRow} from './TaskRow'
 import type {OpenIncremental} from './IncrementalExportDialog'
 import {call} from './native'
 
-const categories=[['all','全部'],['sessions','会话'],['moments','朋友圈'],['stickers','表情包'],['favorites','收藏']] as const
+const categories=[['all','全部'],['sessions','会话'],['moments','朋友圈'],['stickers','表情包'],['favorites','收藏'],['annual','年报']] as const
 const active=(task:any)=>['queued','running'].includes(task.status)
 type Props={tasks:any[];onAction:(action:string,id:string)=>void;onDelete:(task:any)=>void;onChanged:(state:any)=>void;onIncremental:OpenIncremental}
 type Confirmation={ids?:string[];clear?:boolean;category:string;count:number}
