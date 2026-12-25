@@ -7,16 +7,27 @@
   <title>Moect</title>
   <link rel="preload" href="./assets/HarmonyOS_Sans_SC_Regular-DdsgBYS9.ttf" as="font" type="font/ttf" crossorigin>
   <link rel="preload" href="./assets/HarmonyOS_Sans_SC_Medium-C0JYcCxp.ttf" as="font" type="font/ttf" crossorigin>
-  <script type="module" crossorigin src="./assets/index-DKREQllX.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-i2GWG3c5.css">
+  <script type="module" crossorigin src="./assets/index-xBr6G89U.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-CBTj7Ob2.css">
 </head>
 <body>
   <div id="root"></div>
-  <!-- Prime the two small compositor surfaces once. Fully transparent layers are skipped. -->
-  <div id="dialog-warmup" inert aria-hidden="true" class="pointer-events-none motion-reduce:hidden">
-    <span class="frosted-dialog-overlay fixed left-0 top-0 h-24 w-36 opacity-[.003] will-change-[opacity]"></span>
-    <span class="moect-centered-dialog moect-dialog-reveal fixed inset-0 m-auto h-18 w-30 rounded-xl opacity-[.003]" data-state="open">
+  <div id="startup" hidden aria-hidden="true">
+    <img alt=""><img alt="">
+    <img class="startup-center" alt="">
+    <img class="startup-brand" alt="" src="./icon.svg">
+    <div class="startup-track"></div>
+  </div>
+  <!-- One alpha step keeps the compositor from discarding these inert layers. -->
+  <div id="dialog-warmup" hidden inert aria-hidden="true" class="pointer-events-none">
+    <span class="moect-centered-overlay frosted-dialog-overlay fixed inset-0 z-[100] opacity-[.004]" style="--dialog-fade-duration:90ms" data-state="open"></span>
+    <span class="moect-centered-dialog moect-dialog-reveal fixed inset-0 z-[101] m-auto h-[440px] w-full max-w-[630px] rounded-xl opacity-[.004]" style="--dialog-enter-duration:120ms" data-state="open">
       <span class="moect-dialog-frame"><span class="moect-dialog-surface frosted-surface frosted-dialog"></span></span>
+      <span class="flex items-center gap-3 border-b p-6 font-semibold">
+        <span class="size-11 rounded-xl border bg-primary/10"></span>Moect
+      </span>
+      <span class="grid h-64 place-items-center font-medium"><span class="rounded-full bg-primary/10 p-4">软件更新</span></span>
+      <span class="block border-t p-5 text-xs">Moect</span>
     </span>
   </div>
 </body>

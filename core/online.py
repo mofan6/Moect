@@ -195,7 +195,7 @@ class OnlineChannel:
         with self.lock:
             for notice in self._active_notices():
                 if url in notice.get('assets',{}):expected=notice['assets'][url];break
-        if not expected:return {'url':''}
+        if not expected or payload.get('digest',expected)!=expected:return {'url':''}
         target=self.root/'images'/expected
         limit=5*1024*1024
         try:
@@ -206,6 +206,7 @@ class OnlineChannel:
         cached=len(blob)<=limit and hashlib.sha256(blob).hexdigest()==expected
         try:
             if not cached:
+                if payload.get('cached_only'):return {'url':''}
                 blob=self._bytes(url,limit)
                 if hashlib.sha256(blob).hexdigest()!=expected:raise ValueError('公告图片校验失败')
             with Image.open(io.BytesIO(blob)) as picture:

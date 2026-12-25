@@ -11,13 +11,14 @@ if __name__ == '__main__' and getattr(sys, 'frozen', False):
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, Qt, QUrl, Signal as pyqtSignal, Slot as pyqtSlot, QTimer, QEvent
-from PySide6.QtGui import QDesktopServices, QIcon, QOpenGLContext
-from PySide6.QtWidgets import QApplication, QMainWindow, QFileDialog, QMessageBox
+from PySide6.QtCore import QObject, QProcess, Qt, QUrl, Signal as pyqtSignal, Slot as pyqtSlot, QTimer, QEvent, QRectF, QPointF
+from PySide6.QtGui import QDesktopServices, QIcon, QOpenGLContext, QColor, QPainter, QPixmap
+from PySide6.QtWidgets import QApplication, QMainWindow, QFileDialog, QMessageBox, QStyle, QWidget
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEngineUrlRequestInterceptor, QWebEnginePage, QWebEngineSettings, QWebEngineProfile
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from core.service import Service, check_request_size
+from core.startup_cards import card_images, CARD_OFFSETS, StartupProgress, startup_payload
 from core.version import SOURCE_URLS
 from core.backup_picker import BackupPicker
 from core.paths import app_data_root
@@ -117,7 +118,17 @@ class Bridge(QObject):
             if not isinstance(action,str) or not isinstance(payload,dict): raise ValueError('请求无效')
             check_request_size(action, payload)
             if action.startswith('window_'):
-                if action=='window_drag':self.window.windowHandle().startSystemMove()
+                if action=='window_startup':
+                    cover = self.window.cover
+                    self.send(request_id, startup_payload(cover.layers) if cover is not None else None)
+                    return
+                if action=='window_ready':
+                    cover = self.window.cover
+                    if cover is not None:
+                        cover.dismissed.connect(lambda: self.send(request_id, {'maximized': self.window.isMaximized()}))
+                        cover.finish()
+                        return
+                elif action=='window_drag':self.window.windowHandle().startSystemMove()
                 elif action=='window_resize':
                     edge=payload.get('edge')
                     edges={'n':Qt.TopEdge,'s':Qt.BottomEdge,'w':Qt.LeftEdge,'e':Qt.RightEdge,
@@ -202,6 +213,75 @@ class Bridge(QObject):
             self.send(request_id, error=str(exc)[:300] or '操作失败')
 
 
+class StartupCover(QWidget):
+    """Match the first web frame while WebEngine starts behind this widget."""
+    dismissed = pyqtSignal()
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.setGeometry(window.rect())
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.colors = window.service.appearance()
+        self.layers = card_images(UI, self.colors)
+        self.cards = []
+        for data in self.layers:
+            card = QPixmap()
+            card.loadFromData(data)
+            card.setDevicePixelRatio(2)
+            self.cards.append(card)
+        self.progress = StartupProgress()
+        self.amount = self.progress.value()
+        self.frames = QTimer(self)
+        self.frames.setTimerType(Qt.PreciseTimer)
+        self.frames.timeout.connect(self.tick)
+        self.timeout = QTimer(self)
+        self.timeout.setSingleShot(True)
+        self.timeout.timeout.connect(self.dismiss)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self.timeout.isActive():
+            self.timeout.start(8000)
+            if (self.style().styleHint(QStyle.SH_Widget_Animate) and
+                    self.style().styleHint(QStyle.SH_Widget_Animation_Duration) > 0):
+                self.frames.start(round(1000 / max(60, self.screen().refreshRate())))
+
+    def finish(self):
+        if not self.frames.isActive() or not self.isVisible() or self.window().isMinimized():
+            self.dismiss()
+        else:
+            self.progress.finish()
+
+    def tick(self):
+        # Keep the previous full frame visible before responding to window_ready.
+        if self.amount >= 1:
+            self.dismiss()
+            return
+        self.amount = self.progress.value()
+        self.update(self.width()//2-113, self.height()//2+148, 226, 8)
+
+    def dismiss(self):
+        self.frames.stop()
+        self.timeout.stop()
+        self.parentWidget().cover = None
+        self.close()
+        self.dismissed.emit()
+
+    def paintEvent(self, event):
+        with QPainter(self) as p:
+            p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+            p.fillRect(event.rect(), QColor(self.colors['background']))
+            p.translate(self.width()/2, self.height()/2)
+            if event.rect().top() < self.height()//2 + 148:
+                for card, (x,y) in zip(self.cards, CARD_OFFSETS):
+                    p.drawPixmap(QPointF(x-192, y-152), card)
+                self.window().windowIcon().paint(p, -40, -72, 80, 80)
+            p.setPen(Qt.NoPen)
+            for color, amount in [('border',1.), ('primary',self.amount)]:
+                p.setBrush(QColor(self.colors[color]))
+                p.drawRoundedRect(QRectF(-112, 149, 224*amount, 5), 2.5, 2.5)
+
+
 class Window(QMainWindow):
     def __init__(self, service):
         super().__init__()
@@ -228,7 +308,13 @@ class Window(QMainWindow):
         self.channel.registerObject('native',self.bridge)
         self.page.setWebChannel(self.channel)
         self.setCentralWidget(self.view)
+        self.cover=StartupCover(self)
         self.view.load(QUrl.fromLocalFile(str(UI/'index.html')))
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        if getattr(self,'cover',None) is not None:
+            self.cover.setGeometry(self.rect())
 
     def changeEvent(self,event):
         if event.type()==QEvent.WindowStateChange and hasattr(self,'bridge'):
@@ -239,6 +325,7 @@ class Window(QMainWindow):
         active=any(t['status'] in ('running','queued') for t in self.service.config['tasks'])
         if active and QMessageBox.question(self,'退出软件','仍有任务正在处理。退出会取消这些任务，是否退出？',QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
             event.ignore(); return
+        if self.cover is not None:self.cover.dismiss()
         event.accept()
 
     def shutdown(self):

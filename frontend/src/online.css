@@ -59,6 +59,8 @@
   border-radius: 50%;
   color: var(--muted-foreground);
   background: transparent;
+  /* Fade a fixed shadow instead of re-blurring it behind the opening dialog. */
+  box-shadow: 0 0 16px -5px transparent;
   transition: background .2s, color .2s, border-color .2s, box-shadow .2s;
   position: relative;
   gap: 6px;
