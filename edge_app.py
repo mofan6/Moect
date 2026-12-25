@@ -34,6 +34,7 @@ class Api:
     def __init__(self, service):
         self._service = service
         self._window = self._frame = None
+        self._startup = None
         if MAC:
             self._picker = BackupPicker()
 
@@ -51,6 +52,8 @@ class Api:
             payload=payload or {}
             check_request_size(action, payload)
             svc=self._service;window=self._window
+            if action in ('window_startup', 'window_ready'):
+                return {'result': self._startup(action) if self._startup else None}
             if MAC:
                 if action == 'github_check':
                     return {'result': github_check()}
@@ -229,7 +232,12 @@ def run_window(args, service):
         js_api=api,width=DEFAULT_SIZE[0],height=DEFAULT_SIZE[1],min_size=MIN_SIZE,frameless=not MAC,
         easy_drag=False,shadow=True,background_color=service.appearance()['background'])
     api._window=window
-    if MAC:window.events.loaded+=connect_webkit
+    if MAC:
+        def before_show():
+            from core.mac_startup import install_cover
+            api._startup = install_cover(window, service.appearance(), UI)
+        window.events.before_show += before_show
+        window.events.loaded += connect_webkit
     else:window.events.before_show+=api._install_frame
     def closing():
         if any(t['status'] in ('running','queued') for t in service.config['tasks']):

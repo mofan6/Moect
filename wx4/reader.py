@@ -827,6 +827,9 @@ class Wx4Data:
         # Keep source references internal. Binary protobuf fields often contain
         # ASCII hashes/relative filenames which are lost by hex-only matching.
         msg['_resource_source'] = content + '\n' + reference_text(r['packed_info_data'])
+        if msg.get('kind') == 'chatrecord':
+            from .forward import record_directory
+            msg['_record_directory'] = record_directory(r['packed_info_data'])
         return msg
 
     def _build_msg(self, r, id2name, session, shard, *, for_export=False) -> dict:
@@ -1012,15 +1015,13 @@ class Wx4Data:
             return out
 
         if sub_i in (19, 20, 7, 14):
-            rec = _find(root, "recorditem")
+            from .forward import forward_items, record_element
+            rec = record_element(root)
             items = []
             if rec is not None:
                 payload=rec.text if rec.text and rec.text.strip() else ET.tostring(rec,encoding='unicode')
                 msg['_forward_xml']=payload
-                inner = _xml(payload)
-                if inner is not None:
-                    listing=_find(inner,'datalist')
-                    items = (listing if listing is not None else inner).findall('dataitem')
+                items = forward_items(_xml(payload))
             out["kind"] = "chatrecord"
             out['extra']['forward_count']=len(items)
             out['extra']['forward_preview'] = [label[:100] for item in items[:3]

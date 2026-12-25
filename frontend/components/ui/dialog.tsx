@@ -33,6 +33,24 @@ export function useDialogTriggerShape() {
   return [triggerShape, recordTriggerShape] as const
 }
 
+// Paint the blur and moving glass once over the loaded page. A real dialog
+// always takes priority, including when opened during the first paint.
+export function warmDialogLayers() {
+  const sample = document.getElementById("dialog-warmup")
+  if (!sample) return
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return sample.remove()
+  // Let the main window paint first. Never wait for frames on a user click.
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (!sample.isConnected) return
+    sample.hidden = false
+    window.setTimeout(() => sample.remove(), 200)
+  }))
+}
+
+function stopWarmup(overlay: HTMLDivElement | null) {
+  if (overlay) document.getElementById("dialog-warmup")?.remove()
+}
+
 const DialogOverlay = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Overlay>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Overlay> & { frosted?: boolean }
@@ -85,7 +103,7 @@ export const DialogContent = React.forwardRef<
     ref
   ) => (
     <DialogPortal>
-      <DialogOverlay frosted={frosted}
+      <DialogOverlay ref={stopWarmup} frosted={frosted}
         className={cn("moect-centered-overlay", nested ? "z-[102]" : frosted && "moect-page-blur")} />
       <DialogPrimitive.Content
         ref={ref}

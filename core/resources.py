@@ -43,7 +43,6 @@ FILE_INDEX = """
     CREATE INDEX by_name ON files(name);
     CREATE INDEX by_stem ON files(stem);
 """
-FORWARD_EXTENSIONS = {'.dat','.pic','.jpg','.jpeg','.png','.gif','.webp','.wxgf','.mp4','.mov','.silk','.mp3','.wav'}
 INDEX_EXCLUSIONS = {'.db','.db-wal','.db-shm','.log','.ini'}
 
 def media_url(url):
@@ -96,6 +95,11 @@ IMAGE_SUFFIXES = ('', '_h', '.h', '_hd', '.hd', '_c', '_t', '.t', '_thumb', '.th
 IMAGE_VARIANT = re.compile(r'(?:[_.](?:h|hd|t|thumb)|_c)$')
 
 
+def digest_stem(stem):
+    base = IMAGE_VARIANT.sub('', stem)
+    return base if HASH.fullmatch(base) else ''
+
+
 def image_area(path):
     """Only break ties between equally ranked files. Read headers, never inflate pixels here."""
     from PIL import Image
@@ -145,6 +149,13 @@ def read_cached(read, *args):
         raise CachedAttachmentUnavailable('本机附件已清理或暂时无法读取。') from error
 
 
+def valid_document_size(msg, size):
+    """A pending download must remain eligible for incremental repair."""
+    declared = str(msg.get('extra', {}).get('filesize') or '').strip()
+    expected = int(declared) if re.fullmatch('[0-9]{1,19}', declared) else 0
+    return size > 0 and (not expected or size == expected)
+
+
 def media_index_rows(bases, cancel, *, forward=False):
     seen = set()
     deadline = time.monotonic() + 12
@@ -187,7 +198,10 @@ def media_index_rows(bases, cancel, *, forward=False):
                             remaining -= 1
                         name = entry.name.casefold()
                         stem, suffix = os.path.splitext(name)
-                        if (forward and suffix not in FORWARD_EXTENSIONS) or (not forward and suffix in INDEX_EXCLUSIONS):
+                        if suffix in INDEX_EXCLUSIONS:
+                            continue
+                        # Other chats are only queried by a digest (and its image variants).
+                        if forward and not digest_stem(stem):
                             continue
                         yield name, stem, entry.path, scoped, info.st_mtime
             except OSError:
@@ -422,21 +436,51 @@ class ResourceStore:
         return source+'\n'+'\n'.join(text for text,_ in rows)
 
     def _candidates(self,msg):
-        source=self._source(msg)
-        hints=msg.get('_media') or {};values=list(hints.get('hashes') or [])
-        values+=HASH.findall(source);values+=hints.get('paths') or []
-        if msg.get('extra',{}).get('filename'):values.append(msg['extra']['filename'])
-        values+=FILENAME.findall(source)
-        if not values:
-            return []
+        record_paths = self._record_candidates(msg)
+        kind = msg.get('kind')
+        forwarded = msg.get('_forward_item')
+        source = '' if forwarded else self._source(msg)
+        hints = msg.get('_media') or {}
+        filename = msg.get('extra',{}).get('filename') or ''
+        values = list(hints.get('hashes') or ()) + HASH.findall(source)
+        values.extend(hints.get('paths') or ())
+        if filename:values.append(filename)
+        values.extend(FILENAME.findall(source))
+        # Only structured metadata can identify another chat's copy. Never
+        # search a forwarded item's free text or use "0" as a global filename.
+        if forwarded:
+            keys = []
+            for value in values:
+                name = Path(str(value).replace(chr(92), '/')).name.casefold()
+                digest = digest_stem(os.path.splitext(name)[0])
+                if digest:keys.append(digest)
+                elif not msg.get('_forward_cache') and not re.fullmatch(r'[0-9_]+', name):keys.append(name)
+            values = keys
+        if not values:return record_paths
+        indexed = self._indexed_candidates(msg, values)
+        # Delay the account scan until the exact local copy fails validation.
+        if record_paths and kind in ('file','video'):
+            return chain(record_paths, indexed)
+        found = list(dict.fromkeys(chain(record_paths, indexed)))
+        if len(found)>1 and kind in ('image','emoji'):
+            return best_images(found, lambda path:thumbnail_candidate(path,hints))
+        if not found and kind in ('image','emoji') and any(HASH.search(str(v)) for v in values) and not self.forward_indexed and (not self.preview or self.retry):
+            self._index_forward_media()
+            return self._candidates(msg)
+        return found
+
+    def _indexed_candidates(self, msg, values):
         self._index()
-        paths={};kind=msg.get('kind')
-        expected=Path(msg.get('extra',{}).get('filename') or '').suffix.lower()
+        kind = msg.get('kind')
+        hints = msg.get('_media') or {}
+        forwarded = msg.get('_forward_item')
+        expected = Path(msg.get('extra',{}).get('filename') or '').suffix.lower()
         for value in dict.fromkeys(values):
             name=Path(str(value).replace(chr(92),'/')).name.casefold()
             if kind in ('file','video') and HASH.match(name) and thumbnail_candidate(Path(name), hints):
                 continue
             if HASH.fullmatch(name):
+                if forwarded:self._index_forward_media()
                 suffixes = IMAGE_SUFFIXES if kind in ('image', 'emoji') else ('', '_h')
                 # One indexed query per digest, retaining suffix, scope and path priority.
                 terms = ','.join(f'({i},?)' for i in range(len(suffixes)))
@@ -452,6 +496,10 @@ class ResourceStore:
                 matches = self.index.execute(query.format('name'),(name,)).fetchall()
                 if not matches and not Path(name).suffix:
                     matches = self.index.execute(query.format('stem'),(name,)).fetchall()
+                if forwarded:
+                    # Legacy forwards without a record ID may still use msg/file.
+                    # Never take a plain filename from another positional cache.
+                    matches = [row for row in matches if not row[2] or 'rec' not in Path(row[1].casefold()).parts]
                 if len(matches)>1:
                     scoped = [row for row in matches if row[2]]
                     if len(scoped)!=1:
@@ -459,21 +507,49 @@ class ResourceStore:
                         continue
                     # Preserve a single account-wide fallback, never choose between duplicates.
                     if len(matches)>2:matches=scoped
-            for _,path,_ in matches:
+            for _,path,scope in matches:
                 p=Path(path);ext=p.suffix.lower()
                 if kind in ('image','emoji') and ext not in ('','.dat','.pic','.thumb','.jpg','.jpeg','.png','.gif','.webp','.bmp','.wxgf'):continue
                 if kind=='video' and ext not in ('.mp4','.mov','.m4v','.avi','.mkv','.webm'):continue
-                if kind=='file' and expected and ext!=expected and ext in ('.jpg','.jpeg','.png','.gif','.webp','.bmp'):continue
-                paths[p]=None
-        found=list(paths)
-        if len(found)>1 and kind in ('image','emoji'):
-            return best_images(found, lambda path:thumbnail_candidate(path,hints))
-        if not found and kind in ('image','emoji') and any(HASH.search(str(v)) for v in values) and not self.forward_indexed and (not self.preview or self.retry):
-            self._index_forward_media()
-            return self._candidates(msg)
-        return found
+                if kind=='file' and expected and ext!=expected:
+                    if forwarded or scope < 0 or ext in ('.jpg','.jpeg','.png','.gif','.webp','.bmp'):continue
+                yield p
 
-    def _copy(self,source,category,blob=None,extension=None,status='available',role='main',identity_source=None):
+    def _record_candidates(self, msg):
+        """Resolve positional filenames only inside this exact chat and record."""
+        cache = msg.get('_forward_cache')
+        if not msg.get('_forward_item') or not isinstance(cache, dict):return []
+        patterns = {'directory':r'[a-fA-F0-9]{16}', 'month':r'[0-9]{4}-(?:0[1-9]|1[0-2])',
+                    'index':r'[0-9]{1,5}(?:_[0-9]{1,5}){0,5}'}
+        if any(not isinstance(cache.get(key),str) or not re.fullmatch(pattern,cache[key])
+               for key,pattern in patterns.items()):return []
+        attach = self.data.attach_dir(self.session)
+        if not attach:return []
+        try:
+            scope = Path(attach).absolute()
+            if scope.resolve() != scope or not scope.is_relative_to(Path(self.data.account_dir()).resolve()):return []
+        except (OSError, RuntimeError):return []
+        record = scope/cache['month']/'Rec'/cache['directory']
+        if record.name != record.name.lower() and not record.is_dir():
+            record = record.with_name(record.name.lower())
+        index = cache['index'];kind = msg.get('kind')
+        if kind in ('image','emoji'):
+            choices = [record/'Img'/index, record/'Img'/(index+'_t')]
+        elif kind == 'video':choices = [record/'V'/(index+ext) for ext in ('.mp4','.mov','.m4v','.avi','.mkv','.webm')]
+        elif kind == 'file':
+            name = msg.get('extra',{}).get('filename') or ''
+            if not name or name in ('.','..') or any(c in name for c in ('/',chr(92),':')):return []
+            choices = [record/'F'/index/name]
+        else:return []
+        result = []
+        for path in choices:
+            self.cancel()
+            try:
+                if path.is_file() and path.resolve() == path and path.is_relative_to(scope):result.append(path)
+            except (OSError, RuntimeError):continue
+        return result
+
+    def _copy(self,source,category,blob=None,extension=None,status='available',role='main',identity_source=None,*,document=None):
         self.cancel()
         identity_source = str(identity_source or source)
         ext=extension or Path(source).suffix
@@ -487,7 +563,7 @@ class ResourceStore:
             media_extension = ext
         dest=self.out/self.media_folder/category/(identity+media_extension)
         try:
-            self._save_attachment(source, dest, blob)
+            self._save_attachment(source, dest, blob, document)
         except CachedAttachmentUnavailable:
             raise
         except OSError as error:
@@ -503,12 +579,31 @@ class ResourceStore:
         self._save_attachment(source, self.out/relative, None)
         return relative
 
-    def _save_attachment(self, source, dest, blob):
+    def _stream_attachment(self, source, out, document):
+        # Only fullmd5 describes the actual document bytes. Check it in the
+        # existing copy pass, or without writing during an incremental preview.
+        expected = document and document.get('_forward_md5')
+        digest = hashlib.md5(usedforsecurity=False) if expected else None
+        size = 0
+        with read_cached(open, source, 'rb') as src:
+            if out is None and not digest:
+                if document and not valid_document_size(document, read_cached(os.fstat, src.fileno()).st_size):
+                    raise CachedAttachmentUnavailable()
+                if not read_cached(src.read, 1):raise CachedAttachmentUnavailable()
+                return
+            while True:
+                self.cancel()
+                chunk = read_cached(src.read, 1024*1024)
+                if not chunk:break
+                if out is not None:out.write(chunk)
+                if digest:digest.update(chunk)
+                size += len(chunk)
+        if document and (not valid_document_size(document, size) or digest and digest.hexdigest() != expected):
+            raise CachedAttachmentUnavailable()
+
+    def _save_attachment(self, source, dest, blob, document=None):
         if self.probe:
-            if blob is None:
-                with read_cached(open, source, 'rb') as stream:
-                    if not read_cached(stream.read, 1):
-                        raise CachedAttachmentUnavailable('附件为空。')
+            if blob is None:self._stream_attachment(source, None, document)
             return
         if dest.parent not in self._media_dirs:
             dest.parent.mkdir(parents=True,exist_ok=True)
@@ -518,15 +613,13 @@ class ResourceStore:
         elif not dest.exists():
             temporary = dest.with_name(dest.name + '.' + uuid.uuid4().hex + '.part')
             try:
-                with read_cached(open, source, 'rb') as src, temporary.open('wb') as out:
-                    while True:
-                        self.cancel()
-                        chunk = read_cached(src.read, 1024*1024)
-                        if not chunk:break
-                        out.write(chunk)
+                with temporary.open('wb') as out:
+                    self._stream_attachment(source, out, document)
                 os.replace(temporary, dest)
             finally:
                 temporary.unlink(missing_ok=True)
+        elif document:
+            self._stream_attachment(dest, None, document)
 
     def _download(self,url,limit):
         identity=hashlib.sha256(url.encode()).hexdigest()
@@ -638,6 +731,11 @@ class ResourceStore:
                     video=self.codec.video(temp,Path(self.tmp.name)/'cdn-playback.mp4')
                     if video:resources.append(self._copy(video,'video',extension='.mp4',identity_source=source));accepted=True;break
                 elif kind=='file' and not hint.get('encrypted'):
+                    if msg.get('_forward_item'):
+                        expected = msg.get('_forward_md5')
+                        if not valid_document_size(msg, len(blob)) or (
+                                expected and hashlib.md5(blob, usedforsecurity=False).hexdigest() != expected):
+                            continue
                     filename=Path(msg.get('extra',{}).get('filename') or 'attachment.bin').name
                     extension=Path(filename).suffix
                     if not re.fullmatch(r'\.[a-zA-Z0-9]{1,10}',extension):extension='.bin'
@@ -693,8 +791,6 @@ class ResourceStore:
     def forward_record(self, msg):
         # Keep child positions identical for first export and subsequent repairs.
         record = dict(msg.get('forward') or build_forward(self.data, msg))
-        if self.skipped != set(RESOURCE_TYPES):
-            self._index_forward_media()
         if not self.preferences['include_system_messages']:
             record['messages'] = [m for m in record['messages'] if not is_system_message(m)]
         return record
@@ -818,10 +914,10 @@ class ResourceStore:
             for source, suffix in candidates:
                 self.cancel()
                 try:
-                    if repair or kind!='video':
+                    if repair or kind!='video' or msg.get('_forward_item'):
                         info=read_cached(source.stat)
+                        if not info.st_size and (repair or msg.get('_forward_item')):continue
                         if repair:
-                            if not info.st_size:continue
                             msg['_media_stamp']=(info.st_size,info.st_mtime_ns,info.st_ino,info.st_ctime_ns)
                     if kind in ('image','emoji'):
                         if info.st_size>128*1024*1024:
@@ -876,6 +972,8 @@ class ResourceStore:
                         if fallback is None:fallback=(source,'unsupported')
                     else:
                         size = info.st_size
+                        document = msg if msg.get('_forward_item') else None
+                        if document and not valid_document_size(document, size):continue
                         if self.preview_flac and size > 8 * 1024**2:
                             oversized_preview = True
                             continue
@@ -885,7 +983,7 @@ class ResourceStore:
                                 flac = read_cached(stream.read, 4) == b'fLaC'
                         if self.preview_flac and not flac:
                             continue
-                        resource=self._copy(source,'file',extension='.flac' if flac else suffix)
+                        resource=self._copy(source,'file',extension='.flac' if flac else suffix, document=document)
                         resource['size']=size
                         resource['name']=msg.get('extra',{}).get('filename') or resource['name']
                         if flac:
