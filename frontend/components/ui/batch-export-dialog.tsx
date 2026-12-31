@@ -2,7 +2,10 @@
 
 import { useState, useEffect, useRef, useId } from "react"
 import {ArchiveOptions,useArchivePreferences} from "@/src/ArchiveOptions"
-import { Dialog, DialogContent, DialogTitle, type DialogTriggerShape } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogTitle, WorkspaceTitlebar, useDialogTriggerShape, type DialogTriggerShape } from "@/components/ui/dialog"
+import { SenderPicker, type SenderFilter } from "./sender-picker"
+import { call } from "@/src/native"
+import { Loader } from "./loader"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
@@ -40,12 +43,15 @@ interface BatchExportDialogProps {
   outputDir: string
   onChooseOutput: () => Promise<void>
   initialFilter?: PreviewFilter
+  scope?: string
+  entries?: Record<string,string[]>
   triggerShape?: DialogTriggerShape
   canTranscribe?: boolean
   onExport: (config: BatchExportConfig) => Promise<void>
 }
 
-export interface BatchExportConfig {
+export interface BatchExportConfig extends SenderFilter {
+  privacyMode: boolean
   format: ExportFormat
   timeRange: 'all' | 'recent' | 'custom'
   customStartDate?: string
@@ -66,7 +72,47 @@ function ExportSwitch({id,title,description,checked,disabled,onChange}:{id:strin
   return <div className="flex items-center justify-between gap-6 px-5 py-4"><div className="min-w-0"><label htmlFor={id} className="block text-[13px] font-medium cursor-pointer">{title}</label><p id={id+'-description'} className="text-[12px] text-muted-foreground leading-relaxed mt-1">{description}</p></div><Switch id={id} aria-describedby={id+'-description'} checked={checked} disabled={disabled} onCheckedChange={onChange}/></div>
 }
 
-export function BatchExportDialog({ open, onOpenChange, items, outputDir, onChooseOutput, initialFilter, triggerShape, canTranscribe, onExport }: BatchExportDialogProps) {
+function RedactionSample({payload,disabled}:{payload:Record<string,unknown>;disabled:boolean}) {
+  const [shape,record] = useDialogTriggerShape()
+  const [open,setOpen] = useState(false)
+  const [error,setError] = useState('')
+  const [rows,setRows] = useState<{sender:string;time:string;text:string}[]>()
+  const generation = useRef(0)
+  async function show(event:React.MouseEvent<HTMLButtonElement>) {
+    record(event)
+    const id = ++generation.current
+    setOpen(true); setError(''); setRows(undefined)
+    try {
+      const sample = await call('share_preview',payload)
+      if(id===generation.current)setRows(sample)
+    } catch(err) {
+      if(id===generation.current)setError(err instanceof Error ? err.message : '预览失败')
+    }
+  }
+  return <>
+    <Button size="sm" className="h-8 rounded-full shrink-0 text-xs" variant="outline" disabled={disabled} onClick={show}>预览效果</Button>
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogContent nested frosted triggerShape={shape} className="flex flex-col gap-4 p-6 w-[calc(100%_-_2rem)] max-w-lg max-h-[calc(100vh_-_2rem)]">
+        <DialogTitle>脱敏预览</DialogTitle>
+        <DialogDescription className="text-xs leading-relaxed text-muted-foreground">
+          仅展示首个会话符合条件的前 6 条消息摘要。代称在各会话内独立编号，时间和正文仍可能透露身份，分享前请检查导出的文件。
+        </DialogDescription>
+        <div className="min-h-0 space-y-2 overflow-auto overscroll-contain">
+          {error?<p role="alert" className="text-sm text-red-500">{error}</p>
+            :!rows?<Loader size={20} className="mx-auto my-6"/>
+            :!rows.length?<p className="text-sm text-muted-foreground">当前范围没有匹配的消息</p>
+            :rows.map((row,i)=><div key={i} className="px-4 py-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.05]">
+              <div className="flex justify-between text-xs tabular-nums"><span className="font-medium text-primary">{row.sender}</span><span className="text-muted-foreground">{row.time}</span></div>
+              <p className="mt-1 text-sm whitespace-pre-wrap break-words">{row.text}</p>
+            </div>)}
+        </div>
+        <Button className="self-end rounded-full" onClick={()=>setOpen(false)}>关闭</Button>
+      </DialogContent>
+    </Dialog>
+  </>
+}
+
+export function BatchExportDialog({ open, onOpenChange, items, outputDir, onChooseOutput, initialFilter, triggerShape, canTranscribe, onExport, scope, entries }: BatchExportDialogProps) {
   const didInitRef = useRef(false)
   const pathHeadingId = useId()
   const keywordsHeadingId = useId()
@@ -85,12 +131,15 @@ export function BatchExportDialog({ open, onOpenChange, items, outputDir, onChoo
   const itemRows=items.slice(itemPage*100,itemPage*100+100)
   useEffect(()=>{setItemsPage(0)},[open,items.length])
   const [includeSystemMessages, setIncludeSystemMessages] = useState(true)
+  const [privacyMode, setPrivacyMode] = useState(false)
+  const [members,setMembers] = useState<SenderFilter>({})
+  const group = items.length===1 && items[0].type==='group' ? items[0].id : undefined
   const [quickExport, setQuickExport] = useState(false)
   const [includeAvatars, setIncludeAvatars] = useState(true)
   const [allowRemoteMedia, setAllowRemoteMedia] = useState(false)
   const [skipDownloadResourceTypes, setSkipDownloadResourceTypes] = useState<SkipDownloadResourceType[] | undefined>(undefined)
   const [voiceMode,setVoiceMode] = useState<VoiceMode>('off')
-  const selectedVoice = quickExport ? 'skip' : voiceMode
+  const selectedVoice = quickExport || privacyMode ? 'skip' : voiceMode
   const [keywords, setKeywords] = useState('')
   const packaging=useArchivePreferences(open)
   const {zip:archiveZip,encrypt:archiveEncrypt,password:archivePassword}=packaging
@@ -105,6 +154,8 @@ export function BatchExportDialog({ open, onOpenChange, items, outputDir, onChoo
       setSubmitError(null)
       setIsExporting(false)
       setIncludeSystemMessages(true)
+      setPrivacyMode(false)
+      setMembers({senderIds:initialFilter?.senderIds,excludeSenders:initialFilter?.excludeSenders})
       setQuickExport(false)
       setIncludeAvatars(true)
       setAllowRemoteMedia(false)
@@ -132,7 +183,9 @@ export function BatchExportDialog({ open, onOpenChange, items, outputDir, onChoo
       format, timeRange,
       customStartDate: timeRange === 'custom' ? customStartDate : undefined,
       customEndDate: timeRange === 'custom' ? customEndDate : undefined,
-      includeSystemMessages, quickExport, includeAvatars: format !== 'SQLite' && includeAvatars, allowRemoteMedia: allowRemoteMedia && !quickExport,
+      ...(group ? members : {}), privacyMode, includeSystemMessages, quickExport:quickExport || privacyMode,
+      includeAvatars: !privacyMode && format !== 'SQLite' && includeAvatars,
+      allowRemoteMedia: allowRemoteMedia && !quickExport && !privacyMode,
       ...voiceExportOptions(canTranscribe || selectedVoice==='skip' ? selectedVoice : 'off', skipDownloadResourceTypes),
       keywords, archiveZip, archiveEncrypt, archivePassword:archivePassword||undefined,
     }
@@ -172,13 +225,16 @@ export function BatchExportDialog({ open, onOpenChange, items, outputDir, onChoo
   return (
     <Dialog open={open} onOpenChange={handleClose}>
       <DialogContent workspace frosted triggerShape={triggerShape}>
-        <DialogTitle className="sr-only">批量导出聊天记录</DialogTitle>
+        <WorkspaceTitlebar className="pl-12">
+          <DialogTitle className="text-[20px]">批量导出聊天记录</DialogTitle>
+        </WorkspaceTitlebar>
 
         <div className="flex-1 flex min-h-0 w-full">
           {/* 左侧 - 选中的会话列表 */}
-          <div className="w-2/5 max-w-[500px] min-w-[300px] flex-shrink-0 flex flex-col pt-12 pl-12 pr-8 pb-6">
-            <h1 className="text-[20px] font-semibold text-foreground mb-2">批量导出聊天记录</h1>
-            <p className="text-[13px] text-muted-foreground mb-8 leading-relaxed">已选择 {items.length} 个会话进行批量导出。</p>
+          <div className="w-2/5 max-w-[500px] min-w-[300px] flex-shrink-0 flex flex-col pt-2 pl-12 pr-8 pb-6">
+            <p className="text-[13px] text-muted-foreground mb-8 leading-relaxed">
+              {entries ? <>仅导出 {items.length} 个会话中选中的 {Object.values(entries).reduce((n,ids)=>n+ids.length,0)} 条消息。下方筛选会进一步缩小范围，不支持增量更新。</> : <>已选择 {items.length} 个会话进行批量导出。</>}
+            </p>
             
             <div className="flex-1 overflow-hidden">
               <ScrollArea className="h-full rounded-2xl p-2 bg-black/[0.02] dark:bg-white/[0.03]">
@@ -201,7 +257,7 @@ export function BatchExportDialog({ open, onOpenChange, items, outputDir, onChoo
           </div>
 
           {/* 右侧 - 配置选项 */}
-          <div className="mt-2 mr-2 flex-1 min-w-0 overflow-y-auto px-10 xl:px-12 pt-10 pb-8">
+          <div className="mt-2 mr-2 flex-1 min-w-0 overflow-y-auto px-10 xl:px-12 pb-8">
             <div className="w-full max-w-[760px] mx-auto space-y-10">
               {/* 导出格式 */}
               <section>
@@ -244,9 +300,23 @@ export function BatchExportDialog({ open, onOpenChange, items, outputDir, onChoo
               </section>
 
               <section>
-                <h2 className={SECTION_TITLE}>导出内容</h2>
+                <div className={SECTION_TITLE+' flex items-center justify-between gap-2'}>
+                  <h2>导出内容</h2>
+                  {group && <SenderPicker session={group} scope={scope} value={members} onChange={setMembers} disabled={isExporting}/>}
+                </div>
+                {group && !!members.senderIds?.length &&
+                  <p className="-mt-3 mb-3 text-xs text-muted-foreground">仅按消息的发送者筛选。筛选后的归档不支持增量更新。</p>}
                 <div className="rounded-2xl border border-black/[0.06] dark:border-white/[0.08] divide-y divide-black/[0.05] dark:divide-white/[0.06]">
                   <ExportSwitch id="include-system-messages" title="包含系统消息" description="保留群通知、撤回提示等系统消息；关闭后也会过滤合并转发中的系统消息。" checked={includeSystemMessages} onChange={setIncludeSystemMessages} disabled={isExporting}/>
+                  <ExportSwitch id="privacy-mode" title="隐私脱敏" description="使用代称，遮盖常见号码、邮箱和口令，省略头像、卡片详情与附件。保留时间，分享前请复核。" checked={privacyMode} onChange={setPrivacyMode} disabled={isExporting}/>
+                  {privacyMode ? <div className="flex items-center justify-between gap-4 px-5 py-4">
+                    <p className="text-xs text-muted-foreground leading-relaxed">已隐藏附件、头像等选项，关闭脱敏后恢复。脱敏归档不支持增量更新。</p>
+                    <RedactionSample disabled={isExporting||invalidDateRange||!items.length} payload={{
+                      session:items[0]?.id, scope, ...(group?members:{}), query:keywords, timeRange, includeSystemMessages,
+                      selectedEntries:entries?.[items[0]?.id],
+                      start:timeRange==='custom'?customStartDate:undefined, end:timeRange==='custom'?customEndDate:undefined,
+                    }}/>
+                  </div> : <>
                   <ExportSwitch id="quick-export" title="快速导出（跳过全部资源）" description="保留消息与卡片信息，不复制或下载附件、缩略图和头像，不进行媒体解密与转码。" checked={quickExport} onChange={setQuickExport} disabled={isExporting}/>
                   {([
                     {type:'file', title:'仅保留文件元数据，不导出文件', description:'保留已有文件名、大小等信息，不复制或下载文档和其他文件；其他媒体按各自开关处理。'},
@@ -259,6 +329,7 @@ export function BatchExportDialog({ open, onOpenChange, items, outputDir, onChoo
                   {canTranscribe&&<div className="space-y-2 px-5 py-4">
                     <VoiceExportOptions value={selectedVoice} onChange={setVoiceMode} disabled={isExporting} quick={quickExport}/>
                   </div>}
+                  </>}
                 </div>
               </section>
 

@@ -14,7 +14,7 @@ int main(int argc, char **argv) {
     char *name = strrchr(root, '/');
     if (!name) return 1;
     *name++ = '\0';
-    const char *entry = strcmp(name, "MoectMCP") == 0 ? "mcp_server.py" : "app.py";
+    const char *entry = strcmp(name, "MoectMCP") == 0 ? "mcp_server.pyc" : "app.pyc";
     if (snprintf(python, sizeof(python), "%s/runtime/bin/python3.12", root) >= PATH_MAX ||
         snprintf(script, sizeof(script), "%s/app/%s", root, entry) >= PATH_MAX) return 1;
     umask(0077);

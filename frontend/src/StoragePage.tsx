@@ -121,6 +121,9 @@ export function StoragePage({
           ))}
         </div>
       </div>
+      {data?.plugin_download_bytes>0&&<p className="text-xs text-muted-foreground">
+        另有插件下载暂存 {formatBytes(data.plugin_download_bytes)}。清理后需重新下载，正在安装的插件不受影响。
+      </p>}
       {data?.incomplete && <p className="text-xs text-amber-700 dark:text-amber-300">部分缓存暂时无法统计，合计仅包含已读取的文件。</p>}
       <div className="storage-limit space-y-3">
         <div className="flex items-center justify-between gap-3 text-sm">
@@ -177,7 +180,7 @@ export function StoragePage({
           <div className="space-y-2">
             <DialogTitle>清理过期缓存</DialogTitle>
             <DialogDescription className="text-sm leading-relaxed">
-              将清理过期快照、MCP 索引与查询缓存、语音转写缓存等可重新生成的数据，以及旧位置中已确认迁移的副本。当前快照和导出文件会保留。
+              将清理过期快照、MCP 索引与查询缓存、语音转写缓存等可重新生成的数据，以及旧位置中已确认迁移的副本。未完成的插件下载也会清理，正在安装的除外。当前快照、导出文件、已安装的插件和授权都会保留。
             </DialogDescription>
           </div>
           <div className="mt-6 flex flex-wrap justify-end gap-2">

@@ -442,6 +442,9 @@ def cleanup_locked(service, job, limit_bytes=None, total_bytes=None):
     freed = 0
     skipped = 0
     if limit_bytes is None:
+        # Resumable plugin downloads are separate from the movable cache and disk quota.
+        if getattr(service,'plugins',None):
+            freed+=service.plugins.download_cache(clear=True)
         for root in history:
             freed += clean_migrated_copies(service, root, check)
             service._update(job, freed_bytes=freed)

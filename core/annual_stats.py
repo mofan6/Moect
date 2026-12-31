@@ -1,5 +1,7 @@
 """Moect annual report. Consume each chronological session once, without keeping messages."""
+import math
 import re
+from typing import Any, Optional
 from calendar import isleap
 from collections import Counter
 from datetime import date, timedelta
@@ -128,9 +130,89 @@ def _median(histogram):
             return value / 2
 
 
+# Keep the ratios and thresholds of wrapped cards 02 and 04. Only counters,
+# not message contents or sticker files, are retained in these summaries.
+_A4_CHARS_PER_SHEET = 1700
+_A4_SHEETS_PER_CM = 100
+
+
+def _format_height(height_cm: float) -> str:
+    try:
+        cm = float(height_cm)
+    except Exception:
+        cm = 0.0
+    if cm <= 0:
+        return '0cm'
+    if cm < 1:
+        mm = cm * 10.0
+        return f'{mm:.1f}mm'
+    if cm < 100:
+        if cm < 10:
+            return f'{cm:.1f}cm'
+        return f'{cm:.0f}cm'
+    m = cm / 100.0
+    if m < 10:
+        return f'{m:.1f}m'
+    return f'{m:.0f}m'
+
+
+def _a4_stats(chars: int) -> dict[str, Any]:
+    n = int(chars or 0)
+    if n <= 0:
+        return {'sheets': 0, 'heightCm': 0.0, 'heightText': '0cm'}
+    sheets = int(math.ceil(n / float(_A4_CHARS_PER_SHEET)))
+    height_cm = float(sheets) / float(_A4_SHEETS_PER_CM)
+    return {'sheets': int(sheets), 'heightCm': float(height_cm), 'heightText': _format_height(height_cm)}
+
+
+def _pick_persona(*, sent_sticker_count: int, sticker_share: float, peak_hour: Optional[int], top_text_emoji_count: int) -> dict[str, str]:
+    if sent_sticker_count <= 0 and top_text_emoji_count <= 0:
+        return {'code': 'quiet_observer', 'label': '静默观察员', 'reason': '你今年几乎没靠表情表达。'}
+    if peak_hour is not None:
+        if 0 <= int(peak_hour) <= 4 and sent_sticker_count >= 50:
+            return {'code': 'midnight_sticker_king', 'label': '午夜斗图王', 'reason': '高峰活跃在深夜，夜聊斗图火力很足。'}
+    if top_text_emoji_count >= 20 and top_text_emoji_count >= int(sent_sticker_count * 0.6):
+        return {'code': 'text_emoji_narrator', 'label': '小黄脸叙事家', 'reason': '你更常把小黄脸嵌进文字，表达更细腻。'}
+    if sticker_share >= 0.45 and sent_sticker_count >= 80:
+        return {'code': 'sticker_machine_gun', 'label': '表情包机关枪', 'reason': '在你的表达里，表情包占比非常高。'}
+    return {'code': 'steady_fighter', 'label': '稳健斗图手', 'reason': '斗图稳定输出，节奏和分寸都在线。'}
+
+
+class _ExpressionStats:
+    def __init__(self):
+        self.stickers = [0] * 24
+        self.sticker_days = set()
+        self.longest = self.voices = self.voice_seconds = self.voice_timed = 0
+
+    def add(self, day, hour, row):
+        kind = row['kind']
+        if kind == 'emoji':
+            self.stickers[hour] += 1
+            self.sticker_days.add(day)
+        elif kind == 'voice':
+            self.voices += 1
+            if row.get('seconds'):
+                self.voice_seconds += row['seconds']
+                self.voice_timed += 1
+
+    def result(self, chars, count, emojis):
+        sent = sum(self.stickers)
+        peak = self.stickers.index(max(self.stickers)) if sent else None
+        strongest = sum(max((v for k, v in emojis.items() if k.startswith('[') == face),
+                            default=0) for face in (True, False))
+        persona = _pick_persona(sent_sticker_count=sent, sticker_share=sent / max(1, count),
+                                peak_hour=peak, top_text_emoji_count=strongest)
+        return dict(characters=chars, longest=self.longest, paper=_a4_stats(chars),
+                    voices=self.voices, timed=self.voice_timed, voiceSeconds=self.voice_seconds,
+                    stickers=sent, stickerDays=len(self.sticker_days), peakHour=peak,
+                    expressions=sum(emojis.values()), persona=persona['label'] if count else '')
+
+
 class _Pair:
     def __init__(self):
         self.initiated = [0, 0]
+        self.openers = [0, 0]
+        self.night = self.capped_gap = self.replies_sent = 0
         self.hours = [[0] * 24, [0] * 24]
         self.replies = [Counter(), Counter()]
         self.previous_day = self.previous_sender = self.previous_time = None
@@ -144,19 +226,34 @@ class _Pair:
                 self.initiated[sender] += 1
         if sender is not None:
             self.hours[sender][hour] += 1
+            if self.previous_time is None or timestamp - self.previous_time >= 3600:
+                self.openers[sender] += 1
+            if hour < 6:
+                self.night += 1
             if sender not in self.today and self.today:
                 self.mutual_days += 1
             self.today.add(sender)
             if self.previous_sender is not None and self.previous_sender != sender:
                 gap = timestamp - self.previous_time
+                if sender == 0 and gap >= 0:
+                    self.capped_gap += min(gap, 21600)
+                    self.replies_sent += 1
                 if 0 <= gap <= _REPLY_LIMIT:
                     self.replies[sender][gap] += 1
         self.previous_sender = sender
         self.previous_day = day
         self.previous_time = timestamp
 
+    def score(self):
+        # Wrapped card 03 combines reciprocal volume with the mean reply gap,
+        # capping each overnight absence at six hours.
+        if not self.replies_sent:
+            return 0
+        interaction = min(map(sum, self.hours))
+        return math.log1p(interaction) / (1 + self.capped_gap / self.replies_sent / 1800)
+
     def result(self, words, emojis, characters):
-        return dict(initiated=self.initiated, mutualDays=self.mutual_days, hours=self.hours,
+        return dict(initiated=self.initiated, openers=self.openers, mutualDays=self.mutual_days, hours=self.hours,
                     replySeconds=[_median(hist) for hist in self.replies],
                     characters=characters[:2], words=[_frequent(c) for c in words],
                     emojis=[_frequent(c) for c in emojis])
@@ -242,6 +339,10 @@ def build_report(year, sessions, mode):
     monthly_friends, fast_friends = [None] * 12, [None, None]
     bonds = dict(longest=None, mutual=None, streak=None, quieter=None)
     pair = _Pair() if mode == 'pair' else None
+    expression_stats = [_ExpressionStats() for _ in range(2 if pair else 1)]
+    night_friend = best_friend = None
+    best_score = 0
+    calls = call_seconds = longest_call = 0
 
     for index, (session, messages) in enumerate(sessions):
         group = session['is_group']
@@ -280,12 +381,21 @@ def build_report(year, sessions, mode):
                 sent += 1
             if dialog:
                 dialog.add(day, hour, timestamp, sender)
+            if dialog and kind == 'voip' and row.get('seconds'):
+                calls += 1
+                call_seconds += row['seconds']
+                longest_call = max(longest_call, row['seconds'])
+            own = sender is not None and sender < len(expression_stats)
+            if own and kind in ('voice', 'emoji'):
+                expression_stats[sender].add(day, hour, row)
             if kind in ('text', 'quote'):
                 text = (row.get('text') or '').strip()
                 if not text or (kind == 'quote' and text in ('[引用回复]', '[引用消息]')):
                     continue
                 characters[sender if sender is not None else 2] += len(text)
-                if sender == 0 or (pair and sender == 1):
+                if own:
+                    stats = expression_stats[sender]
+                    stats.longest = max(stats.longest, len(text))
                     _expressions(text, words[sender], emojis[sender])
 
         if not count:
@@ -303,6 +413,12 @@ def build_report(year, sessions, mode):
             _rank_friends(label, monthly, dialog.replies, monthly_friends, fast_friends)
             if not pair:
                 _rank_bonds(bonds, label, active, dialog.mutual_days, best_run, monthly, finished)
+                if dialog.night and (not night_friend or dialog.night > night_friend['count']):
+                    night_friend = dict(label, count=dialog.night)
+                score = dialog.score()
+                if score > best_score:
+                    best_score = score
+                    best_friend = dict(label, count=dialog.replies_sent, days=dialog.mutual_days)
         top.append(dict(label, count=count, sent=sent, days=active))
         top.sort(key=lambda item: item['count'], reverse=True)
         del top[_TOP:]
@@ -321,6 +437,10 @@ def build_report(year, sessions, mode):
         types=[dict(label=label, count=n) for label, n in kinds.most_common()],
         friends=friends, groups=groups, retained=retained, topFriends=top_friends, topGroups=top_groups,
         monthlyFriends=monthly_friends, fastFriends=fast_friends, bonds=bonds,
+        nightFriend=night_friend, bestFriend=best_friend,
+        calls=dict(count=calls, seconds=call_seconds, longest=longest_call),
+        styles=[stats.result(characters[i], directions[i], emojis[i])
+                for i, stats in enumerate(expression_stats)],
         words=_frequent(words[0], words[1] if pair else None),
         emojis=_frequent(emojis[0], emojis[1] if pair else None),
         pair=pair.result(words, emojis, characters) if pair else None,

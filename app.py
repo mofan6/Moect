@@ -139,7 +139,14 @@ class Bridge(QObject):
                 elif action=='window_minimize':self.window.showMinimized()
                 elif action=='window_maximize':
                     self.window.showNormal() if self.window.isMaximized() else self.window.showMaximized()
-                elif action=='window_close':self.window.close()
+                elif action=='window_background':self.window.background()
+                elif action=='window_close':
+                    status = self.service.call('close_status', {})
+                    if not payload.get('confirmed') and (status['planned'] or status['busy']):
+                        self.send(request_id,False)
+                        return
+                    self.window.allow_exit = True
+                    self.window.close()
                 elif action!='window_state':raise ValueError('不支持的窗口操作')
                 self.send(request_id,{'maximized':self.window.isMaximized()});return
             folder = None
@@ -321,9 +328,36 @@ class Window(QMainWindow):
             self.bridge.windowState.emit(self.isMaximized())
         super().changeEvent(event)
 
+    tray = None
+    allow_exit = False
+
+    def background(self):
+        from PySide6.QtWidgets import QSystemTrayIcon, QMenu
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.showMinimized()
+            return
+        if self.tray is None:
+            self.tray = QSystemTrayIcon(self.windowIcon(), self)
+            menu = QMenu(self)
+            menu.addAction('显示主窗口', self.reopen)
+            menu.addAction('退出软件', lambda: self.reopen(True))
+            self.tray.activated.connect(lambda reason: self.reopen() if reason in
+                (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick) else None)
+            self.tray.setContextMenu(menu)
+        self.tray.show()
+        self.hide()
+
+    def reopen(self, quit=False):
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.tray.hide()
+        if quit:
+            self.page.runJavaScript("window.dispatchEvent(new Event('moect-exit'))")
+
     def closeEvent(self,event):
-        active=any(t['status'] in ('running','queued') for t in self.service.config['tasks'])
-        if active and QMessageBox.question(self,'退出软件','仍有任务正在处理。退出会取消这些任务，是否退出？',QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:
+        if not self.allow_exit:
+            self.page.runJavaScript("window.dispatchEvent(new Event('moect-close'))")
             event.ignore(); return
         if self.cover is not None:self.cover.dismiss()
         event.accept()
@@ -369,6 +403,7 @@ def main():
         service.config['export_dir'] = str(output/'exports')
         service.asset_tutorial({'kind':'app'},mark=True)
     window=Window(service)
+    window.allow_exit=bool(args.smoke)
     app.aboutToQuit.connect(window.shutdown)
     window.show()
     if args.smoke:

@@ -32,7 +32,12 @@
   `;
 
   class DateRange extends HTMLElement {
-    static get observedAttributes() { return ['start', 'end', 'empty-label', 'trigger-label', 'pressed', 'disabled']; }
+    static get observedAttributes() { return ['start', 'end', 'start-only', 'empty-label', 'trigger-label', 'pressed', 'disabled']; }
+    get startOnly() { return this.hasAttribute('start-only'); }
+    get startValue() {
+      const value = this.getAttribute('start') || '';
+      return this.startOnly && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value + 'T00:00' : value;
+    }
     constructor() { super(); this.attachShadow({mode: 'open'}); this.month = today(); this.s = ''; this.e = ''; this.stage = 0; this.menu = null; }
     connectedCallback() { this.render(); }
     attributeChangedCallback() { if (this.isConnected) this.updateTrigger(); }
@@ -41,9 +46,9 @@
     updateTrigger() {
       const trigger = this.q('.trigger');
       if (!trigger) return;
-      const s = this.getAttribute('start') || '', e = this.getAttribute('end') || '';
+      const s = this.startValue, e = this.getAttribute('end') || '';
       const label = this.getAttribute('trigger-label');
-      const range = valid(s) ? `${s.replace('T',' ')}${valid(e) ? ' 至 ' + e.replace('T',' ') : ''}` : '';
+      const range = valid(s) ? `${s.replace('T',' ')}${this.startOnly ? ' 至最新' : valid(e) ? ' 至 ' + e.replace('T',' ') : ''}` : '';
       this.q('.caption').textContent = label || range || this.getAttribute('empty-label') || '选择时间范围（留空显示全部）';
       trigger.title = range || this.q('.caption').textContent;
       trigger.disabled = this.hasAttribute('disabled');
@@ -64,8 +69,9 @@
       // The archive may move its controls between the header and sidebar on resize.
       const reposition = () => requestAnimationFrame(position);
       trigger.onclick = () => {
-        const s = this.getAttribute('start') || '', e = this.getAttribute('end') || '';
-        this.s = s; this.e = e; this.stage = 0; this.month = valid(s) ? new Date(s + 'Z') : today(); this.fill();
+        const s = this.startValue;
+        dialog.setAttribute('aria-label', this.startOnly ? '选择开始时间（北京时间）' : '选择时间范围（北京时间）');
+        this.s = s; this.e = this.startOnly ? '' : this.getAttribute('end') || ''; this.stage = 0; this.month = valid(s) ? new Date(s + 'Z') : today(); this.fill();
         dialog.showModal(); trigger.setAttribute('aria-expanded', 'true'); this.modal(true);
         position();
         window.addEventListener('resize', reposition);
@@ -74,7 +80,7 @@
       this.q('.next').onclick = () => { this.closeMenu(); this.month = calendar(this.month.getUTCFullYear(), this.month.getUTCMonth() + 1); this.fill(); };
       this.q('.year').onclick = event => this.openMenu('year', event.currentTarget);
       this.q('.mon').onclick = event => this.openMenu('month', event.currentTarget);
-      this.q('.today-button').onclick = () => { this.closeMenu(); this.month = today(); const d = day(this.month); this.s = d + 'T00:00'; this.e = d + 'T23:59'; this.stage = 0; this.fill(); };
+      this.q('.today-button').onclick = () => { this.closeMenu(); this.month = today(); const d = day(this.month); this.s = d + 'T00:00'; this.e = this.startOnly ? '' : d + 'T23:59'; this.stage = 0; this.fill(); };
       this.q('.cancel').onclick = () => dialog.close();
       this.q('.clear').onclick = () => this.commit('', '');
       this.q('.apply').onclick = () => { if (this.valid()) this.commit(this.s, this.e); };
@@ -99,8 +105,8 @@
       this.q('dialog').close(); this.setAttribute('start', start); this.setAttribute('end', end);
       this.dispatchEvent(new CustomEvent('range-change', {detail: {start, end}, bubbles: true, composed: true}));
     }
-    valid() { return valid(this.s) && valid(this.e) && this.s <= this.e; }
-    validate() { this.q('.apply').disabled = !this.valid(); this.q('.error').textContent = this.s > this.e ? '结束时间不能早于开始时间' : ''; }
+    valid() { return valid(this.s) && (this.startOnly || valid(this.e) && this.s <= this.e); }
+    validate() { this.q('.apply').disabled = !this.valid(); this.q('.error').textContent = !this.startOnly && this.s > this.e ? '结束时间不能早于开始时间' : ''; }
     button(text, className, action) {
       const button = document.createElement('button'); button.type = 'button'; button.textContent = text; button.className = className; button.onclick = action; return button;
     }
@@ -189,7 +195,8 @@
         const value = day(calendar(year, month, n)), s = this.s.slice(0, 10), e = this.e.slice(0, 10);
         const button = this.button(n, 'day' + (value === s || value === e ? ' edge' : value > s && value < e ? ' between' : '') + (value === current ? ' today' : ''), () => {
           this.closeMenu();
-          if (!this.stage) { this.s = value + 'T' + (this.s.slice(11) || '00:00'); this.e = value + 'T' + (this.e.slice(11) || '23:59'); this.stage = 1; }
+          if (this.startOnly) this.s = value + 'T' + (this.s.slice(11) || '00:00');
+          else if (!this.stage) { this.s = value + 'T' + (this.s.slice(11) || '00:00'); this.e = value + 'T' + (this.e.slice(11) || '23:59'); this.stage = 1; }
           else { if (value < this.s.slice(0,10)) { const previous = this.s.slice(0,10); this.s = value + 'T' + this.s.slice(11); this.e = previous + 'T' + this.e.slice(11); } else this.e = value + 'T' + this.e.slice(11); this.stage = 0; }
           this.fill();
         });
@@ -199,6 +206,11 @@
       for (const [key, label, fallback] of [['s', '开始', '00:00'], ['e', '结束', '23:59']]) {
         const wrap = document.createElement('div'), title = document.createElement('div'), date = document.createElement('div'), clock = document.createElement('div');
         wrap.className = 'endpoint'; title.className = 'label'; title.textContent = label; date.className = 'date'; date.textContent = this[key].slice(0,10).replaceAll('-', '/') || '请选择日期'; clock.className = 'clock';
+        if (key === 'e' && this.startOnly) {
+          date.textContent = '自动更新至最新消息';
+          wrap.append(title, date); endpoints.append(wrap);
+          continue;
+        }
         const current = this[key].slice(11) || fallback;
         for (let part = 0; part < 2; part++) {
           if (part) { const colon = document.createElement('span'); colon.className = 'colon'; colon.textContent = ':'; clock.append(colon); }

@@ -1,4 +1,4 @@
-# Moect 2.1.1 · Linux x86_64
+# Moect 2.2.0 · Linux x86_64
 
 支持本地已解密的 4.x 备份、演示模式、会话预览、导出和 MCP 聊天记录查询。数据目录结构和使用方法见 [Linux 使用说明](Linux使用说明.txt)。
 
@@ -39,3 +39,5 @@ npm --prefix frontend run build
 安装版的应用目录为 `/opt/moect`，便携版的应用目录为解压后的顶层目录。目录下的 app 存放桌面应用和已构建界面，runtime 存放独立的 CPython 3.12、Qt 和相关依赖。依赖版本见 dependencies.txt 与 THIRD_PARTY_LICENSES/Linux-runtime.txt。
 
 两个原生入口均由 scripts/launcher.c 编译。应分别放置名为 Moect、MoectMCP 的可执行文件，程序根据实际文件名选择对应入口。安装版的两个系统快捷命令分别指向这两个文件。
+
+发行版的应用模块由 CPython 3.12 编译为与源码同目录布局的字节码，两个启动入口分别加载 app.pyc、mcp_server.pyc。直接运行源码仍使用 .py 文件。

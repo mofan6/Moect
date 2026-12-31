@@ -7,7 +7,12 @@ import sqlite3
 
 from . import mcp_history as history
 from wx4.message_schema import message_table
+from wx4.reader import normalize_local_type
 from .data import time_bounds
+
+
+# Refresh older call placeholders without rebuilding unchanged text and media rows.
+CALL_TEXT_VERSION = 'voip-1'
 
 
 def _tokens(folded):
@@ -55,6 +60,8 @@ def _stamp(raw, names, owner, is_group, context):
         if not is_group or (isinstance(body, str) and not raw['compress_content'] and
                             ('\n' not in body or (sender and body.lstrip().startswith(f'{sender}:\n')))):
             return _digest(owner, sender, tuple(raw))
+    if normalize_local_type(raw['local_type']) == 50:
+        return _digest(context, tuple(raw), CALL_TEXT_VERSION)
     return _digest(context, tuple(raw))
 
 

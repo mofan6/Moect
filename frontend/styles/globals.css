@@ -121,18 +121,6 @@ html[data-theme-reveal]::view-transition-new(root) {
     inset 0 0 0 1px var(--frosted-highlight),
     inset 0 2px 3px -2px var(--frosted-highlight);
 }
-.moect-workspace-dialog {
-  --workspace-inset: 1rem;
-  inset-inline: var(--workspace-inset);
-}
-.moect-workspace-titlebar {
-  inset-inline: calc(-1 * var(--workspace-inset));
-  background-color: var(--background);
-  background-color: color-mix(in srgb, var(--background) 48%, transparent);
-}
-@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
-  .moect-workspace-titlebar { background-color: var(--background); }
-}
 @media (prefers-reduced-motion: no-preference) {
   .moect-chat-preview {
     /* Retain the layer without locking its raster scale while the first page loads. */

@@ -1,4 +1,4 @@
-import {createContext,createRef,useCallback,useContext,useEffect,useMemo,useRef,useState} from 'react'
+import {createContext,createRef,useCallback,useContext,useEffect,useImperativeHandle,useMemo,useRef,useState} from 'react'
 import type {MouseEvent} from 'react'
 import {createPortal} from 'react-dom'
 import ReactMarkdown,{type Components} from 'react-markdown'
@@ -94,7 +94,7 @@ function useOnlineMarkdown(body?:string){
 const automaticNoticeShape={width:36,height:36}
 
 type Release={has_update:boolean;latest_version:string;current_version:string}
-export function OnlineCenter({summary,blocked,sidebar,version}:{summary:any;blocked:boolean;sidebar:boolean;version:string}){
+export function OnlineCenter({checkUpdate,summary,blocked,sidebar,version}:{checkUpdate:React.Ref<React.MouseEventHandler<HTMLButtonElement>>;summary:any;blocked:boolean;sidebar:boolean;version:string}){
   const [release,setRelease]=useState<Release>(),[checking,setChecking]=useState(false),[checkError,setCheckError]=useState('')
   const checkRelease=async()=>{
     if(checking)return
@@ -154,6 +154,7 @@ export function OnlineCenter({summary,blocked,sidebar,version}:{summary:any;bloc
     if(first)shown.current.add(first.id)
     void call('online_check').catch(()=>{})
   }
+  useImperativeHandle(checkUpdate,()=>event=>show('update',event))
   const read=async()=>{
     if(!notice)return
     if(notice.read){dismiss();return}

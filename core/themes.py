@@ -47,11 +47,16 @@ def archive_theme(value=None):
     if isinstance(accent, str) and accent.startswith('plugin:') and isinstance(colors, list) and len(colors) == 2:
         import re
         if all(isinstance(color, str) and re.fullmatch('#[a-fA-F0-9]{6}', color) for color in colors):
-            return dict(mode=mode, accent=accent, colors=colors)
+            result=dict(mode=mode, accent=accent, colors=colors)
+            if 'decoration' in value:
+                from .theme_art import valid_scene
+                if valid_scene(value['decoration']):
+                    result['decoration']=value['decoration']
+            return result
     return dict(mode=mode, accent=accent if isinstance(accent, str) and accent in ACCENT_IDS else 'violet')
 
 
-def theme_archive(template,theme=None):
+def theme_archive(template,theme=None,*,annual=False):
     """Color CSS only; message text, SVG payloads and transfer status keep intact."""
     import re
     theme=archive_theme(theme)
@@ -82,7 +87,12 @@ def theme_archive(template,theme=None):
         css=re.sub(r'((?:background|background-color)\s*:\s*)white\b',r'\1var(--card)',css,flags=re.I)
         css=re.sub(r'(\bcolor\s*:\s*)white\b',r'\1var(--primary-foreground)',css,flags=re.I)
         variables=':root{color-scheme:'+theme['mode']+';'+''.join('--'+k+':'+v+';' for k,v in colors.items())+'--moect-backdrop:rgba(0,0,0,'+('.5' if theme['mode']=='dark' else '.25')+')}*{scrollbar-color:var(--primary) var(--background)}'
+        if 'decoration' in theme and not decorated[0]:
+            from .theme_art import archive_css
+            css+=archive_css(theme,annual=annual)
+            decorated[0]=True
         return match.group(1)+variables+css+match.group(3)
+    decorated=[False]
     return re.sub(r'(<style\b[^>]*>)(.*?)(</style>)',style,template,flags=re.S|re.I)
 
 

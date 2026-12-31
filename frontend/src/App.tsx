@@ -1,7 +1,15 @@
-import {BookOpen} from 'lucide-react'
+import {BookOpen,FolderHeart,Search} from 'lucide-react'
+import {ConversationTools} from './ConversationTools'
+import {DiscoveryDialog} from './DiscoveryDialog'
+import {McpApproval} from './McpApproval'
+import {TaskInspector} from './TaskInspector'
+import {CalendarClock} from 'lucide-react'
+import {CloseDialog} from './CloseDialog'
+import {SchedulePage} from './SchedulePage'
 import {AnnualPage} from './AnnualPage'
 import {SettingsPage} from './SettingsPage'
 import {PluginsPage,notifyPluginChanges,pluginUpdate,voiceEnabled,type Plugin} from './PluginsPage'
+import {useArtwork,artStyle,ThemeCompanion} from './PluginPass'
 import {AboutPage} from './AboutPage'
 import {FavoritesPage} from './FavoritesPage'
 // Adapted from shuakami/qq-chat-exporter qce-v4-tool/app/page.tsx (GPL-3.0).
@@ -40,7 +48,7 @@ import {AppTutorial} from './AppTutorial'
 import {OnlineCenter} from './OnlineCenter'
 import {useAssetTutorial} from './AssetTutorial'
 
-const titles:Record<string,string>={overview:'概览',annual:'年报',sessions:'会话',tasks:'任务',stickers:'表情包',moments:'朋友圈',plugins:'插件',settings:'设置',about:'关于',favorites:'收藏'}
+const titles:Record<string,string>={overview:'概览',annual:'年报',schedule:'定时导出',sessions:'会话',tasks:'任务',stickers:'表情包',moments:'朋友圈',plugins:'插件',settings:'设置',about:'关于',favorites:'收藏'}
 const active=(status:string)=>status==='queued'||status==='running'
 const report=(error:any)=>toast.error('操作未完成',{description:error.message,duration:Infinity})
 
@@ -100,6 +108,11 @@ export function App(){
   const [sessions,setSessions]=useState<any[]>([]),[loading,setLoading]=useState(false)
   const [batch,setBatch]=useState(false),[selected,setSelected]=useState(new Set<string>())
   const [exportItems,setExportItems]=useState<BatchExportItem[]>([]),[exportOpen,setExportOpen]=useState(false)
+  const [selectedEntries,setSelectedEntries]=useState<Record<string,string[]>>()
+  const [inspector,setInspector]=useState('')
+  const [panel,setPanel]=useState<'discover'|'organize'|''>('')
+  const [toolShape,recordTool]=useDialogTriggerShape()
+  const openCollections=(e:MouseEvent<HTMLButtonElement>)=>{recordTool(e);setPanel('organize')}
   const [exportFilter,setExportFilter]=useState<PreviewFilter>()
   const [preview,setPreview]=useState<PreviewChat|null>(null),[previewOpen,setPreviewOpen]=useState(false)
   const [previewTriggerShape,recordPreviewTriggerShape]=useDialogTriggerShape()
@@ -111,9 +124,11 @@ export function App(){
   const [changingAppearance,setChangingAppearance]=useState(false),appearanceBusy=useRef(false)
   const refreshing=useRef(false),stateRef=useRef<any>(null)
   const notifiedTasks=useRef(new Set<string>())
+  const checkUpdate=useRef<React.MouseEventHandler<HTMLButtonElement>>(null)
   const libraryEpoch=useRef(0),loadSequence=useRef(0),changingLibrary=useRef(false)
   const pendingSort=useRef<any>(null),sortSequence=useRef(0),sortQueue=useRef<Promise<any>>(Promise.resolve())
   const clearSessionView=useCallback(()=>{
+    setSelectedEntries(undefined);setPanel('');setInspector('')
     loadSequence.current++
     setSessions([]);setLoading(false);setSelected(new Set());setBatch(false);setTaskStats(undefined)
     setPreview(null);setPreviewOpen(false);setExportItems([]);setExportFilter(undefined);setExportOpen(false)
@@ -122,10 +137,10 @@ export function App(){
     const current=stateRef.current
     // A plugin can change the active palette or remove it. Preserve explicit
     // appearance changes while an animation or a settings request is in flight.
-    const syncPalette=current?.accent?.startsWith('plugin:')&&!appearanceBusy.current&&
-      data.theme===current.theme&&(data.accent===current.accent||!data.accents?.some((a:any)=>a.id===current.accent))
+    const syncPalette=current&&(current.accent?.startsWith('plugin:')||data.accent?.startsWith('plugin:'))&&!appearanceBusy.current&&
+      data.theme===current.theme&&(data.accent===current.accent||current.plus?.active!==data.plus?.active||current.plus?.offerUntil!==data.plus?.offerUntil||current.plus?.revision!==data.plus?.revision||!data.accents?.some((a:any)=>a.id===current.accent))
     if(current&&!syncPalette)data=appearanceOnly
-      ? {...current,theme:data.theme,accent:data.accent,appearance:data.appearance}
+      ? {...current,theme:data.theme,accent:data.accent,appearance:data.appearance,plus:data.plus??current.plus}
       : {...data,theme:current.theme,accent:current.accent,appearance:current.appearance}
     if(pendingSort.current)data={...data,session_sort:pendingSort.current}
     const changed=JSON.stringify(current)!==JSON.stringify(data)
@@ -138,7 +153,8 @@ export function App(){
     }
     if(!changed)return
     if(current){
-      notifyPluginChanges(current.plugins,data.plugins)
+      const failure=data.plus?.pluginFailure
+      notifyPluginChanges(current.plugins,data.plugins,failure?.serial!==current.plus?.pluginFailure?.serial?failure:undefined)
       if(current.session_scope!==data.session_scope && !changingLibrary.current)clearSessionView()
       const taskIds=new Set(data.tasks.map((task:any)=>task.id))
       for(const task of current.tasks){
@@ -149,7 +165,7 @@ export function App(){
       if(!['completed','failed'].includes(task.status)||notifiedTasks.current.has(task.id))continue
       notifiedTasks.current.add(task.id)
       if(!current)continue
-      if(task.kind==='export'&&task.status==='completed')notifyExportComplete(task)
+      if(task.kind==='export'&&task.status==='completed'&&!task.media_archive)notifyExportComplete(task)
     }
   },[clearSessionView])
   const saveSessionSort=useCallback((preference:any)=>{
@@ -187,7 +203,7 @@ export function App(){
       if(epoch!==libraryEpoch.current||old!==stateRef.current)return
       update(data)
       if(old&&data.library&&!data.storage_busy&&
-        (old.storage_dir!==data.storage_dir||old.storage_busy||old.session_scope!==data.session_scope)){
+        (old.storage_dir!==data.storage_dir||old.library?.data_revision!==data.library?.data_revision||old.storage_busy||old.session_scope!==data.session_scope)){
         await load()
         if(epoch!==libraryEpoch.current)return
       }
@@ -233,7 +249,8 @@ export function App(){
     const date=new Date(Number(s.last_time)*1000)
     return Number.isFinite(date.getTime())?[[s.username,date.toISOString()]]:[]
   })),[sessions])
-  const chooseItems=(ids:string[],filter?:PreviewFilter,event?:MouseEvent<HTMLElement>)=>{
+  const chooseItems=(ids:string[],filter?:PreviewFilter,event?:MouseEvent<HTMLElement>,entries?:Record<string,string[]>)=>{
+    setSelectedEntries(entries)
     const wanted=new Set(ids)
     recordExportTriggerShape(event)
     setExportFilter(filter)
@@ -248,6 +265,10 @@ export function App(){
     recordPreviewTriggerShape(event)
     setPreview({type:session.is_group?'group':'friend',id,name:session.display,scope:state.session_scope,initialFilter})
     setPreviewOpen(true)
+  }
+  const locate=(id:string,stamp:number,focusId?:string)=>{
+    if(!sessions.some(s=>s.username===id))return toast.error('当前会话不可用，请重新连接原账号。')
+    setPanel('');setInspector('');showPreview(id,undefined,{anchor:stamp,focusId})
   }
   const restoreSequence=useRef(0)
   const cancelRestore=useCallback(()=>{restoreSequence.current++},[])
@@ -315,6 +336,7 @@ export function App(){
       await call('export',{
         scope:state.session_scope,sessions:exportItems.map(i=>i.id),format:config.format.toLowerCase(),timeRange:config.timeRange,
         start:config.customStartDate||'',end:config.customEndDate||'',query:config.keywords,
+        privacyMode:config.privacyMode,senderIds:config.senderIds,excludeSenders:config.excludeSenders,entries:selectedEntries,
         includeSystemMessages:config.includeSystemMessages,quickExport:config.quickExport,
         includeAvatars:config.includeAvatars,allowRemoteMedia:config.allowRemoteMedia,
         voiceTranscription:config.voiceTranscription,
@@ -338,7 +360,13 @@ export function App(){
     appearanceBusy.current=true;setChangingAppearance(true)
     try{update(await call('settings',{accent:id}),true)}catch(e){report(e)}finally{appearanceBusy.current=false;setChangingAppearance(false)}
   }
-  const nativeAction=async(action:string,payload:any={})=>{try{const data=await call(action,payload);if((action==='choose_output'||action==='delete_task')&&!data.cancelled)update(data);if(action==='choose_diagnostics'&&!data.cancelled)toast.success('诊断信息已导出')}catch(e){report(e)}}
+  const nativeAction=async(action:string,payload:any={})=>{
+    if(action==='task_panel'){setInspector(payload.id);return}
+    if(action==='task_pause'||action==='task_resume'){
+      try{await call(action,payload);await refresh()}catch(e){report(e)}
+      return
+    }
+    try{const data=await call(action,payload);if((action==='choose_output'||action==='delete_task')&&!data.cancelled)update(data);if(action==='choose_diagnostics'&&!data.cancelled)toast.success('诊断信息已导出')}catch(e){report(e)}}
   const connectBusy=connecting||loading
   const {dialog:hiddenDialog,hide,showList,saving:visibilitySaving}=useHiddenSessions(state,connectBusy||state?.storage_busy,(next,ids)=>{
     if(next.session_scope!==stateRef.current?.session_scope)return
@@ -356,11 +384,17 @@ export function App(){
   })
   const {openIncremental,dialog:incrementalDialog}=useIncrementalExport(!!state?.library&&!state.library.demo,()=>{setTab('tasks');void refresh()})
   const plugins:Plugin[]=state?.plugins||[]
-  const annual=state?.annual_enabled===true
+  const dark=state?.theme==='dark'
+  const appArt=useArtwork(state?.plus?.decoration,dark,true)
+  const sameArt=state?.plus?.annualArt===state?.plus?.decoration
+  const reportArt=useArtwork(sameArt?'':state?.plus?.annualArt,dark)
+  const scheduled=!!state?.schedule_enabled
+  useEffect(()=>{if(tab==='schedule'&&!scheduled)setTab('overview')},[tab,scheduled])
+  const annual=state?.annual_enabled===true||state?.group_annual_enabled===true
   useEffect(()=>{if(tab==='annual'&&!annual)setTab('overview')},[tab,annual])
   // Test hooks exercise this same page and bridge, using only fictional records.
   window.__wce={setTab,demo,chooseItems,closePreview:()=>setPreviewOpen(false),showPreview,sessions,state}
-  if(startupFailed)return <div className="h-screen flex flex-col bg-background">
+  if(startupFailed)return <div className="h-screen flex flex-col bg-background"><CloseDialog/>
     <div className="flex h-12 items-center px-4"><WindowDragRegion/><WindowControls/></div>
     <div className="flex flex-1 flex-col items-center justify-center gap-4 pb-12"><p role="alert">暂时无法加载 Moect，请重试。</p><Button onClick={retryStartup}>重试</Button></div>
   </div>
@@ -368,40 +402,54 @@ export function App(){
   const tutorialOpen=onboarding.open||assetOverlayOpen||mcpTutorialOpen
   const tasks=state.tasks,exports=tasks.filter((t:any)=>t.kind==='export'),stats={total:exports.length,running:exports.filter((t:any)=>active(t.status)).length,completed:exports.filter((t:any)=>t.status==='completed').length}
   const overviewStats=state.library?stats:{total:0,running:0,completed:0}
-  const nav=[{id:'overview',label:'概览',icon:Activity},...(annual?[{id:'annual',label:'年报',icon:BookOpen}]:[]),{id:'sessions',label:'会话',icon:MessageCircle},{id:'tasks',label:'任务',icon:Zap},{id:'stickers',label:'表情包',icon:Sticker},{id:'moments',label:'朋友圈',icon:Images},{id:'favorites',label:'收藏',icon:Bookmark}]
+  const nav=[{id:'overview',label:'概览',icon:Activity},...(annual?[{id:'annual',label:'年报',icon:BookOpen}]:[]),{id:'sessions',label:'会话',icon:MessageCircle},{id:'tasks',label:'任务',icon:Zap},...(scheduled?[{id:'schedule',label:'定时导出',icon:CalendarClock}]:[]),{id:'stickers',label:'表情包',icon:Sticker},{id:'moments',label:'朋友圈',icon:Images},{id:'favorites',label:'收藏',icon:Bookmark}]
   const canTranscribe=voiceEnabled(plugins)
   const bottom=[{id:'plugins',label:'插件',icon:Puzzle},{id:'settings',label:'设置',icon:Settings},{id:'about',label:'关于',icon:HelpCircle}]
-  const navButton=(item:any)=>{const Icon=item.icon,hasUpdate=item.id==='plugins'&&plugins.some(pluginUpdate);const Item=item.id==='annual'?AnnualNavButton:motion.button;return <Item key={item.id} id={`nav-${item.id}`} aria-description={hasUpdate?'有插件可更新':undefined} onClick={()=>setTab(item.id)} className={`w-full flex items-center gap-2.5 px-2 py-[6px] text-[14px] font-medium rounded-lg transition-colors ${tab===item.id?'text-primary bg-primary/10':'text-muted-foreground hover:text-foreground hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'}`}><Icon className="w-[18px] h-[18px] flex-shrink-0"/><span className={hasUpdate?'relative':'truncate'}>{item.label}{hasUpdate&&<i className="online-update-dot" aria-hidden="true"/>}</span>{item.id==='tasks'&&stats.running>0&&<Loader size={12} className="ml-auto text-blue-600"/>}</Item>}
+  const navButton=(item:any)=>{const Icon=item.icon,hasUpdate=item.id==='plugins'&&plugins.some(pluginUpdate);const Item=item.id==='annual'||item.id==='schedule'?AnnualNavButton:motion.button;return <Item key={item.id} id={`nav-${item.id}`} aria-current={tab===item.id?'page':undefined} aria-description={hasUpdate?'有插件可更新':undefined} onClick={()=>setTab(item.id)} className={`w-full flex items-center gap-2.5 px-2 py-[6px] text-[14px] font-medium rounded-lg transition-colors ${tab===item.id?'text-primary bg-primary/10':'text-muted-foreground hover:text-foreground hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'}`}><Icon className="w-[18px] h-[18px] flex-shrink-0"/><span className={hasUpdate?'relative':'truncate'}>{item.label}{hasUpdate&&<i className="online-update-dot" aria-hidden="true"/>}</span>{item.id==='tasks'&&stats.running>0&&<Loader size={12} className="ml-auto text-blue-600"/>}</Item>}
   const deleteTask=(t:any)=>toast.info('删除这条任务记录？',{description:t.title+' · 导出的文件仍会保留',duration:Infinity,action:{label:'删除记录',onClick:()=>nativeAction('delete_task',{id:t.id})}})
   const taskRow=(t:any,compact=false)=><TaskRow key={t.id} task={t} compact={compact} onAction={(action,id)=>nativeAction(action,{id})} onDelete={deleteTask} onIncremental={openIncremental}/>
-  return <TooltipProvider><div className="flex h-screen w-full bg-background font-sans overflow-hidden"><AnimatePresence initial={false}>{sidebar&&<motion.div initial={{width:0,opacity:0}} animate={{width:208,opacity:1}} exit={{width:0,opacity:0}} className="h-full flex flex-col flex-shrink-0 overflow-hidden select-none relative"><div data-home-nav className="w-[208px] h-full flex flex-col"><button onClick={openConnect} className="flex items-center px-4 h-14 flex-shrink-0 text-left"><div className="flex items-center gap-2.5 min-w-0"><Avatar className="w-7 h-7 flex-shrink-0 rounded-full">{state.library?.profile?.avatar_url&&<AvatarImage src={state.library.profile.avatar_url}/>}<AvatarFallback className="text-[11px] rounded-full">{state.library?.profile?.name?.[0]||<img src="./icon.svg" className="w-full h-full" alt="Moect"/>}</AvatarFallback></Avatar><span className="text-[14px] font-semibold text-foreground truncate">{state.library?.name||'Moect'}</span></div></button><div className="flex-1 overflow-y-auto px-2 py-1"><div className="space-y-0.5"><AnimatePresence initial={false}>{nav.map(navButton)}</AnimatePresence></div><div className="mt-4 mb-1 px-2"><span className="text-[12px] font-medium text-muted-foreground/60 uppercase tracking-wider">系统</span></div><div className="space-y-0.5">{bottom.map(navButton)}</div></div><div className="sidebar-footer flex-shrink-0 pb-2 space-y-1"><div className="sidebar-links" role="group" aria-label="项目链接"><button type="button" onClick={()=>nativeAction('source',{name:'project'})} title="打开 GitHub 仓库"><span>GitHub</span></button><button type="button" onClick={()=>nativeAction('source',{name:'website'})} title="打开 Moect 官网"><span>Moect</span></button></div><div className="sidebar-actions" role="group" aria-label="更新、公告与外观"><div id="sidebar-online"/><button onClick={theme} disabled={changingAppearance} aria-busy={changingAppearance} title="切换亮暗" className="sidebar-theme-shortcut inline-flex h-9 w-9 items-center justify-center rounded-full bg-transparent hover:bg-accent transition-colors"><ThemeToggleIcon dark={state.theme==='dark'}/></button></div></div></div></motion.div>}</AnimatePresence><div data-home-panel className="flex-1 flex flex-col overflow-hidden sm:m-2 sm:rounded-xl sm:border sm:border-black/[0.05] sm:shadow-[0_2px_8px_rgba(0,0,0,0.015)] bg-card dark:border-white/[0.06]"><div className="flex flex-shrink-0 items-center justify-between border-b border-black/[0.06] dark:border-white/[0.06] px-4 h-12"><div className="flex items-center gap-2 text-[14px]"><button onClick={()=>setSidebar(!sidebar)} aria-label="切换侧栏" className="p-1 -ml-1 rounded-full text-muted-foreground/60 hover:text-muted-foreground hover:bg-black/[0.04] dark:hover:bg-white/[0.04] transition-colors">{sidebar?<PanelLeftClose className="w-4 h-4"/>:<PanelLeftOpen className="w-4 h-4"/>}</button><span className="font-medium text-muted-foreground">Moect</span><span className="text-muted-foreground/30">/</span><span className="font-semibold text-foreground">{titles[tab]}</span></div><WindowDragRegion/><div className="flex items-center gap-2">{state.library?.demo&&<Badge variant="secondary" className="text-xs rounded-full">演示数据</Badge>}{tab==='sessions'&&<><Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2" onClick={()=>void reload()} title="重新读取备份" disabled={connectBusy||!state.library}>{loading?<Loader size={16}/>:<RefreshCw className="w-4 h-4"/>}</Button><Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2.5" onClick={()=>{setBatch(!batch);setSelected(new Set())}}>批量选择</Button></>}{tab==='tasks'&&<Button size="sm" className="h-8 text-[13px] rounded-full px-2.5" onClick={()=>setTab('sessions')}>新建任务</Button>}<Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2.5" onClick={openConnect}>{sourceLabel}</Button><WindowControls/></div></div><div className={tab==='overview'?'flex-1 overflow-auto overview-scroll':tab==='annual'?'flex flex-1 min-h-0 flex-col overflow-hidden':'flex-1 overflow-auto'}>
+  return <TooltipProvider><div className="flex h-screen w-full bg-background font-sans overflow-hidden" data-theme-art={appArt?'active':undefined} style={appArt?.style}><AnimatePresence initial={false}>{sidebar&&<motion.div initial={{width:0,opacity:0}} animate={{width:208,opacity:1}} exit={{width:0,opacity:0}} className="h-full flex flex-col flex-shrink-0 overflow-hidden select-none relative"><div data-home-nav className="w-[208px] h-full flex flex-col"><button onClick={openConnect} className="flex items-center px-4 h-14 flex-shrink-0 text-left"><div className="flex items-center gap-2.5 min-w-0"><Avatar className="w-7 h-7 flex-shrink-0 rounded-full">{state.library?.profile?.avatar_url&&<AvatarImage src={state.library.profile.avatar_url}/>}<AvatarFallback className="text-[11px] rounded-full">{state.library?.profile?.name?.[0]||<img src="./icon.svg" className="w-full h-full" alt="Moect"/>}</AvatarFallback></Avatar><span className="text-[14px] font-semibold text-foreground truncate">{state.library?.name||'Moect'}</span></div></button><div className="flex-1 overflow-y-auto px-2 py-1"><div className="space-y-0.5"><AnimatePresence initial={false}>{nav.map(navButton)}</AnimatePresence></div><div className="mt-4 mb-1 px-2"><span className="text-[12px] font-medium text-muted-foreground/60 uppercase tracking-wider">系统</span></div><div className="space-y-0.5">{bottom.map(navButton)}</div>{appArt&&<ThemeCompanion key={state.plus?.decoration} lines={appArt.lines}/>}</div><div className="sidebar-footer flex-shrink-0 pb-2 space-y-1"><div className="sidebar-links" role="group" aria-label="项目链接"><button type="button" onClick={()=>nativeAction('source',{name:'project'})} title="打开 GitHub 仓库"><span>GitHub</span></button><button type="button" onClick={()=>nativeAction('source',{name:'website'})} title="打开 Moect 官网"><span>Moect</span></button></div><div className="sidebar-actions" role="group" aria-label="更新、公告与外观"><div id="sidebar-online"/><button onClick={theme} disabled={changingAppearance} aria-busy={changingAppearance} title="切换亮暗" className="sidebar-theme-shortcut inline-flex h-9 w-9 items-center justify-center rounded-full bg-transparent hover:bg-accent transition-colors"><ThemeToggleIcon dark={state.theme==='dark'}/></button></div></div></div></motion.div>}</AnimatePresence><div data-home-panel className="flex-1 flex flex-col overflow-hidden sm:m-2 sm:rounded-xl sm:border sm:border-black/[0.05] sm:shadow-[0_2px_8px_rgba(0,0,0,0.015)] bg-card dark:border-white/[0.06]"><div className="flex flex-shrink-0 items-center justify-between px-4 h-12"><div className="flex items-center gap-2 text-[14px]"><button onClick={()=>setSidebar(!sidebar)} aria-label="切换侧栏" className="p-1 -ml-1 rounded-full text-muted-foreground/60 hover:text-muted-foreground hover:bg-black/[0.04] dark:hover:bg-white/[0.04] transition-colors">{sidebar?<PanelLeftClose className="w-4 h-4"/>:<PanelLeftOpen className="w-4 h-4"/>}</button><span className="font-medium text-muted-foreground">Moect</span><span className="text-muted-foreground/30">/</span><span className="font-semibold text-foreground">{titles[tab]}</span></div><WindowDragRegion/><div className="flex items-center gap-2">{state.library?.demo&&<Badge variant="secondary" className="text-xs rounded-full">演示数据</Badge>}{tab==='sessions'&&<><Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2" onClick={()=>void reload()} title="重新读取备份" disabled={connectBusy||!state.library}>{loading?<Loader size={16}/>:<RefreshCw className="w-4 h-4"/>}</Button><Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2.5" onClick={()=>{setBatch(!batch);setSelected(new Set())}}>批量选择</Button></>}{tab==='tasks'&&<Button size="sm" className="h-8 text-[13px] rounded-full px-2.5" onClick={()=>setTab('sessions')}>新建任务</Button>}<Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2.5" onClick={openConnect}>{sourceLabel}</Button><WindowControls/></div></div><div className={tab==='overview'?'flex-1 overflow-auto overview-scroll':tab==='annual'?'flex flex-1 min-h-0 flex-col overflow-hidden':'flex-1 overflow-auto'}>
   {!!state.library?.partial_shards&&['overview','sessions','annual'].includes(tab)&&
     <p role="status" className="mx-4 mt-3 rounded-xl bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200">
       当前仅显示可读取的记录，{state.library.partial_shards} 个数据库异常。导出内容可能不完整，请打开完整备份。
     </p>}
-  {tab==='overview'&&<div className="p-6 space-y-6"><div className="flex items-center gap-4"><Avatar data-home-avatar className="w-12 h-12 rounded-full">{state.library?.profile?.avatar_url&&<AvatarImage src={state.library.profile.avatar_url}/>}<AvatarFallback className="rounded-full text-sm">{state.library?.profile?.name?.[0]||<img src="./icon.svg" className="w-full h-full" alt="Moect"/>}</AvatarFallback></Avatar><div><h2 className="text-lg font-semibold text-foreground">{state.library?.name||'Moect'}</h2><div className="flex items-center gap-2 mt-0.5 text-sm text-muted-foreground"><span>{state.library?(state.library.demo?'演示归档 · 虚构数据':`微信 ${state.library.profile?.alias||state.library.profile?.wxid||'本地归档'}`):'本地模式 · 尚未打开备份'}</span></div></div></div><div className="grid grid-cols-3 gap-4"><div className="rounded-xl p-4"><div className="text-sm text-muted-foreground">导出任务</div><div className="text-2xl font-semibold tracking-tight mt-1">{overviewStats.total}</div><div className="text-xs text-muted-foreground/60 mt-1">进行中 {overviewStats.running} · 完成 {overviewStats.completed}</div></div><div className="rounded-xl p-4"><div className="text-sm text-muted-foreground">群组</div><div className="text-2xl font-semibold tracking-tight mt-1">{groups.length}</div></div><div className="rounded-xl p-4"><div className="text-sm text-muted-foreground">好友</div><div className="text-2xl font-semibold tracking-tight mt-1">{friends.filter(friend=>!friend.sessionCategory||friend.sessionCategory==='friend').length}</div></div></div><div className="flex items-center gap-3"><Button onClick={event=>state.library?setTab('sessions'):openConnect(event)} className="rounded-full">{state.library?'新建任务':sourceLabel}</Button><Button variant="outline" onClick={()=>setTab('sessions')} className="rounded-full">浏览会话</Button><Button variant="outline" onClick={()=>setTab('tasks')} className="rounded-full">查看任务</Button></div>{!state.library&&<div className="rounded-xl bg-card p-6 space-y-4"><div className="space-y-1.5"><h3 className="text-[15px] font-semibold">{sourceLabel}，开始导出</h3><p className="text-[13px] text-muted-foreground/80 leading-relaxed">选择一份已解密的电脑微信 4.x 备份。也可以先体验演示数据。</p></div><Button variant="outline" className="rounded-full" onClick={demo}>体验演示</Button></div>}{state.library&&exports.length>0&&<div><div className="flex items-center justify-between mb-3"><h3 className="text-sm font-medium">最近任务</h3><button onClick={()=>setTab('tasks')} className="text-sm text-muted-foreground hover:text-foreground">查看全部</button></div><div className="rounded-xl divide-y divide-black/[0.04] dark:divide-white/[0.04] overflow-hidden">{exports.slice(0,5).map((t:any)=>taskRow(t,true))}</div></div>}</div>}
-  {tab==='sessions'&&<div inert={visibilitySaving} className="px-4 pt-2 pb-5 space-y-2">{state.library?<SessionList key={state.session_scope} sortPreference={state.session_sort} onSortPreferenceChange={saveSessionSort} groups={groups} friends={friends} batchMode={batch} selectedItems={selected} recentActivityMap={recent} taskStatsMap={taskStats} onToggleBatchMode={()=>setBatch(!batch)} onToggleItem={toggle} onSelectMany={selectMany} onSelectAll={ids=>selectMany(ids||new Set(sessions.map(s=>(s.is_group?'group_':'friend_')+s.username)),'add')} onClearSelection={()=>setSelected(new Set())} onHideSelected={hide ? event=>hide(event,batchIds()) : undefined} hasHiddenSessions={state.hidden_session_count>0} onOpenBatchExportDialog={getBatch} canRestoreLastExport={!loading && !connectBusy && state.last_export_available && sessions.length>0} onRestoreLastExport={restoreLastExport} onCancelRestore={cancelRestore} onExportChat={(id,event)=>chooseItems([id],undefined,event)} onPreviewChat={showPreview}/>:<div className="rounded-xl bg-card p-6 space-y-4"><h3 className="text-[15px] font-semibold">尚未打开备份</h3><p className="text-[13px] text-muted-foreground/80 leading-relaxed">打开备份后，可以预览消息或批量导出。</p><div className="flex gap-2"><Button onClick={openConnect} className="rounded-full">{sourceLabel}</Button><Button onClick={demo} variant="ghost" className="rounded-full">演示模式</Button></div></div>}</div>}
+  {tab==='overview'&&<div className="p-6 space-y-6"><div className="flex items-center gap-4"><Avatar data-home-avatar className="w-12 h-12 rounded-full">{state.library?.profile?.avatar_url&&<AvatarImage src={state.library.profile.avatar_url}/>}<AvatarFallback className="rounded-full text-sm">{state.library?.profile?.name?.[0]||<img src="./icon.svg" className="w-full h-full" alt="Moect"/>}</AvatarFallback></Avatar><div><h2 className="text-lg font-semibold text-foreground">{state.library?.name||'Moect'}</h2><div className="flex items-center gap-2 mt-0.5 text-sm text-muted-foreground"><span>{state.library?(state.library.demo?'演示归档 · 虚构数据':`微信 ${state.library.profile?.alias||state.library.profile?.wxid||'本地归档'}`):'本地模式 · 尚未打开备份'}</span></div></div></div><div data-overview-stats className="grid grid-cols-3 gap-4"><div className="rounded-xl p-4"><div className="text-sm text-muted-foreground">导出任务</div><div className="text-2xl font-semibold tracking-tight mt-1">{overviewStats.total}</div><div className="text-xs text-muted-foreground/60 mt-1">进行中 {overviewStats.running} · 完成 {overviewStats.completed}</div></div><div className="rounded-xl p-4"><div className="text-sm text-muted-foreground">群组</div><div className="text-2xl font-semibold tracking-tight mt-1">{groups.length}</div></div><div className="rounded-xl p-4"><div className="text-sm text-muted-foreground">好友</div><div className="text-2xl font-semibold tracking-tight mt-1">{friends.filter(friend=>!friend.sessionCategory||friend.sessionCategory==='friend').length}</div></div></div><div className="flex items-center gap-3"><Button onClick={event=>state.library?setTab('sessions'):openConnect(event)} className="rounded-full">{state.library?'新建任务':sourceLabel}</Button><Button variant="outline" onClick={()=>setTab('sessions')} className="rounded-full">浏览会话</Button><Button variant="outline" onClick={()=>setTab('tasks')} className="rounded-full">查看任务</Button></div>{!state.library&&<div className="rounded-xl bg-card p-6 space-y-4"><div className="space-y-1.5"><h3 className="text-[15px] font-semibold">{sourceLabel}，开始导出</h3><p className="text-[13px] text-muted-foreground/80 leading-relaxed">选择一份已解密的电脑微信 4.x 备份。也可以先体验演示数据。</p></div><Button variant="outline" className="rounded-full" onClick={demo}>体验演示</Button></div>}{state.library&&exports.length>0&&<div><div className="flex items-center justify-between mb-3"><h3 className="text-sm font-medium">最近任务</h3><button onClick={()=>setTab('tasks')} className="text-sm text-muted-foreground hover:text-foreground">查看全部</button></div><div className="rounded-xl divide-y divide-black/[0.04] dark:divide-white/[0.04] overflow-hidden">{exports.slice(0,5).map((t:any)=>taskRow(t,true))}</div></div>}</div>}
+  {tab==='sessions'&&<div inert={visibilitySaving} className="px-4 pt-2 pb-5 space-y-2">{state.library?<SessionList key={state.session_scope}
+    onCollect={openCollections} tools={<>
+     <Button variant="outline" size="sm" className="h-8 rounded-full text-[13px]" disabled={loading} onClick={e=>{recordTool(e);setPanel('discover')}} title="查消息、找文件或向本地知识库提问"><Search/>全局搜索</Button>
+     <Button aria-label="会话分组" variant="outline" className="size-8 shrink-0 rounded-full p-0" title="会话分组与联系人变化" disabled={loading} onClick={openCollections}><FolderHeart/></Button>
+    </>} sortPreference={state.session_sort} onSortPreferenceChange={saveSessionSort} groups={groups} friends={friends} batchMode={batch} selectedItems={selected} recentActivityMap={recent} taskStatsMap={taskStats} onToggleBatchMode={()=>setBatch(!batch)} onToggleItem={toggle} onSelectMany={selectMany} onSelectAll={ids=>selectMany(ids||new Set(sessions.map(s=>(s.is_group?'group_':'friend_')+s.username)),'add')} onClearSelection={()=>setSelected(new Set())} onHideSelected={hide ? event=>hide(event,batchIds()) : undefined} hasHiddenSessions={state.hidden_session_count>0} onOpenBatchExportDialog={getBatch} canRestoreLastExport={!loading && !connectBusy && state.last_export_available && sessions.length>0} onRestoreLastExport={restoreLastExport} onCancelRestore={cancelRestore} onExportChat={(id,event)=>chooseItems([id],undefined,event)} onPreviewChat={showPreview}/>:<div className="rounded-xl bg-card p-6 space-y-4"><h3 className="text-[15px] font-semibold">尚未打开备份</h3><p className="text-[13px] text-muted-foreground/80 leading-relaxed">打开备份后，可以预览消息或批量导出。</p><div className="flex gap-2"><Button onClick={openConnect} className="rounded-full">{sourceLabel}</Button><Button onClick={demo} variant="ghost" className="rounded-full">演示模式</Button></div></div>}</div>}
   {onboarding.checked&&!onboarding.open&&(tab==='stickers'||tab==='moments')&&<AccountAssetsPage key={tab+'-'+state.session_scope} kind={tab} library={state.library} busy={!!state.storage_busy}
     timelineHelpHidden={state.moments_timeline_help_hidden} onHideTimelineHelp={()=>hideAssetHelp('moments_timeline_help_hidden')} onConnect={openConnect} onExportQueued={()=>{setTab('tasks');void refresh()}}/>}
   {onboarding.checked&&!onboarding.open&&tab==='favorites'&&<FavoritesPage key={state.session_scope} library={state.library} canTranscribe={canTranscribe} busy={!!state.storage_busy} helpHidden={state.favorites_help_hidden} onHideHelp={()=>hideAssetHelp('favorites_help_hidden')} onConnect={openConnect} onExportQueued={()=>{setTab('tasks');void refresh()}} onOverlayChange={setAssetOverlayOpen}/>}
+  <CloseDialog/>
+  {tab==='schedule'&&scheduled&&<SchedulePage key={state.schedule_source||state.session_scope||'none'} state={state} sessions={sessions}
+    groups={groups} friends={friends} recentActivityMap={recent} taskStatsMap={taskStats} onTasks={()=>setTab('tasks')}/>}
   {tab==='tasks'&&<TasksPage tasks={tasks} onAction={(action,id)=>void nativeAction(action,{id})} onDelete={deleteTask} onChanged={update} onIncremental={openIncremental}/>}
-  {tab==='annual'&&annual&&<AnnualPage key={[state.session_scope,state.library?.data_revision,state.hidden_session_count].join(':')}
+  {tab==='annual'&&annual&&<AnnualPage style={artStyle((sameArt?appArt:reportArt)?.style,state.plus?.annualColors)} personalEnabled={!!state.annual_enabled} groupEnabled={!!state.group_annual_enabled} key={[state.session_scope,state.library?.data_revision,state.hidden_session_count].join(':')}
     scope={state.session_scope} onConnect={openConnect} onSaved={refresh}
     onPreview={(id,year,day)=>sessions.some(s=>s.username===id)?showPreview(id,undefined,{start:(day||year+'-01-01')+'T00:00',end:(day||year+'-12-31')+'T23:59'}):toast.error('当前会话不可用，请刷新后重试')}
     onExport={(id,year)=>sessions.some(s=>s.username===id)?chooseItems([id],{start:year+'-01-01T00:00',end:year+'-12-31T23:59'}):toast.error('当前会话不可用，请刷新后重试')}/>}
-  {tab==='plugins'&&<PluginsPage plugins={plugins} annualEnabled={annual}
-    onAnnualSaved={enabled=>update({...stateRef.current,annual_enabled:enabled})} onChanged={refresh} onAction={nativeAction}/>}
+  {tab==='plugins'&&<PluginsPage checkUpdate={event=>checkUpdate.current?.(event)} scheduleEnabled={scheduled} plugins={plugins} pass={state.plus} accent={state.accent} scope={state.session_scope}
+    onAppearance={async()=>{update(await call('state'),true);await refresh()}} annualEnabled={!!state.annual_enabled} groupEnabled={!!state.group_annual_enabled}
+    onAnnualSaved={(enabled,group)=>update({...stateRef.current,annual_enabled:enabled,group_annual_enabled:group})} onChanged={refresh} onAction={nativeAction}/>}
   {tab==='settings'&&<SettingsPage state={state} changingAppearance={changingAppearance} onTheme={theme} onAccent={accent} onAction={action=>void nativeAction(action)} onConnect={openConnect} onShowHidden={showList} onDemo={demo} onTutorial={onboarding.show} mcpTutorialOpen={mcpTutorialOpen} onMcpTutorialChange={setMcpTutorialOpen} onStorageChanged={refresh} onError={report}/> }
   {tab==='about'&&<AboutPage version={state.version} onSource={name=>void nativeAction('source',{name})}/> }
   </div></div></div>
   {incrementalDialog}
   {hiddenDialog}
+  <McpApproval request={state.mcp_action} refresh={refresh}/>
+  {state.library&&<DiscoveryDialog key={['find',state.session_scope,state.library.data_revision,state.hidden_session_count].join(':')} open={panel==='discover'} scope={state.session_scope} triggerShape={toolShape}
+    onOpenChange={v=>{if(!v)setPanel('')}} onLocate={locate} onExport={entries=>{setPanel('');chooseItems(Object.keys(entries),undefined,undefined,entries)}}/>}
+  {state.library&&<ConversationTools key={['organize',state.session_scope,state.library.data_revision,state.hidden_session_count].join(':')} scope={state.session_scope} open={panel==='organize'} shape={toolShape} selected={batch?batchIds():[]} sessions={sessions}
+    close={()=>setPanel('')} select={ids=>{const picked=new Set(ids);setSelected(new Set(sessions.filter(s=>picked.has(s.username)).map(s=>(s.is_group?'group_':'friend_')+s.username)));setBatch(true);setPanel('')}}/>}
+  <TaskInspector key={['inspector',state.session_scope,state.hidden_session_count].join(':')} task={tasks.find((t:any)=>t.id===inspector)} close={()=>setInspector('')} locate={locate}/>
   <MessagePreviewModal open={previewOpen} onClose={()=>setPreviewOpen(false)} chat={preview} triggerShape={previewTriggerShape} onRefresh={reload} refreshing={connectBusy} revision={state.library?.data_revision} onExport={(filter,event)=>{if(preview)chooseItems([preview.id],filter,event)}}/>
-  <BatchExportDialog open={exportOpen} onOpenChange={setExportOpen} items={exportItems} outputDir={state.export_dir} onChooseOutput={()=>nativeAction('choose_output')} initialFilter={exportFilter} triggerShape={exportTriggerShape} onExport={exportChats}
+  <BatchExportDialog scope={state.session_scope} entries={selectedEntries} open={exportOpen} onOpenChange={setExportOpen} items={exportItems} outputDir={state.export_dir} onChooseOutput={()=>nativeAction('choose_output')} initialFilter={exportFilter} triggerShape={exportTriggerShape} onExport={exportChats}
     canTranscribe={canTranscribe}/>
   <Dialog open={connectOpen} onOpenChange={open=>{if(!connecting)setConnectOpen(open)}}><DialogContent frosted triggerShape={connectTriggerShape} className="flex max-h-[calc(100vh-2rem)] w-[calc(100%_-_2rem)] flex-col gap-4 p-5 sm:p-8">
     <BackupDialog hasLibrary={!!state.library} onCloseLibrary={logout} onOpen={importArchive} busy={connecting}/>
   </DialogContent></Dialog>
-  {onboarding.open&&<AppTutorial onClose={onboarding.close}/>} <OnlineCenter version={state.version} summary={state.online} sidebar={sidebar} blocked={!onboarding.checked||tutorialOpen||connectOpen||previewOpen||exportOpen}/>
+  {onboarding.open&&<AppTutorial onClose={onboarding.close}/>} <OnlineCenter checkUpdate={checkUpdate} version={state.version} summary={state.online} sidebar={sidebar} blocked={!!panel||!!inspector||!onboarding.checked||tutorialOpen||connectOpen||previewOpen||exportOpen}/>
   {onboarding.checked&&!tutorialOpen&&<Toaster position="bottom-right" theme="macos"/>}</TooltipProvider>
 }

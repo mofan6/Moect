@@ -193,6 +193,8 @@ def export_stickers(archive,library,payload,folder,assets,progress,cancel,status
     with closing(ResourceStore(archive.data,'',folder,cancel,status,{'includeAvatars':False})) as resources:
         with closing(_resolved_stickers(resources,selected,total,download,progress,status,save_item)) as entries:
             for item in entries:
+                if issue := payload.get('_issue'):
+                    issue('emoji','thumbnail' if item['quality']=='thumbnail' else item['status'],item['name'],identity=item['md5'])
                 resources.report.write(json_line({k:item[k] for k in ('id','group','name','md5','status','quality')}))
                 data['items'].append(item)
         data['resource_summary']=dict(resources.stats)
@@ -632,6 +634,14 @@ def export_moments(archive,library,payload,folder,assets,progress,cancel,status)
                 comment['resources']=clean(attachments)
             months.add(post['create_time'],post_media)
             if post['status']=='unsupported':resources.stats['unsupported']+=1
+            if issue := payload.get('_issue'):
+                if post['status']=='unsupported':
+                    issue('moment','unsupported',item['id'],item['create_time'],item['author_name'])
+                for num, result in enumerate(post_media,1):
+                    state = result['status']
+                    if state=='missing' and any(r.get('role')=='thumbnail' for r in result['resources']):
+                        state = 'thumbnail'
+                    issue(result['kind'],state,f'第 {num} 项',item['create_time'],item['author_name'])
             for result in post_media:
                 item['resources'].extend(result['resources']);item['media_status'].append(result['status'])
                 item['media_diagnostics'].append({k:result[k] for k in ('kind','status','reason','diagnostics') if k in result})

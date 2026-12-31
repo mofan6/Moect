@@ -5,8 +5,9 @@ import {LocalMediaPreview} from "@/src/LocalMediaPreview"
 import {WeChatText} from "@/src/WeChatText"
 import { Button } from "@/components/ui/button"
 import { PagePicker } from "./page-picker"
+import { SenderPicker, type SenderFilter } from "./sender-picker"
 import { DateRangePicker } from "@/components/ui/date-range-picker"
-import { Dialog, DialogContent, DialogTitle, type DialogTriggerShape } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogTitle, WorkspaceTitlebar, type DialogTriggerShape } from "@/components/ui/dialog"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
 import { Loader } from "@/components/ui/loader"
 import {
@@ -62,7 +63,7 @@ interface MessagePreviewResponse {
   hasNext: boolean
 }
 
-export type PreviewFilter = {start?: string; end?: string; query?: string}
+export type PreviewFilter = SenderFilter & {start?: string; end?: string; query?: string; anchor?:number; focusId?:string}
 
 function messageTime(timestamp: number) {
   // Match the archive's fixed UTC+08:00 clock, regardless of the viewer's timezone.
@@ -106,8 +107,13 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
   const [hasNext, setHasNext] = useState(false)
   const [searchQuery, setSearchQuery] = useState("")
   const [appliedFilter, setAppliedFilter] = useState<PreviewFilter>({})
+  const focused = useRef<HTMLDivElement>(null)
+  const target = appliedFilter.focusId || messages.find(m=>appliedFilter.anchor!==undefined && Math.floor(m.msgTime)===Math.floor(appliedFilter.anchor))?.msgId
+  useEffect(()=>{
+    if (!loading && target) focused.current?.scrollIntoView({block:'center'})
+  },[messages,target,loading])
 
-  const fetchMessages = async (page: number, filter: PreviewFilter = appliedFilter) => {
+  const fetchMessages = async (page: number, filter: PreviewFilter = appliedFilter, locate=false) => {
     if (!chat) return
     const generation=++fetchGeneration.current
     setCurrentPage(page)
@@ -115,18 +121,25 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
     setError(null)
 
     try {
-      const data: MessagePreviewResponse = await call('qce_preview', {
+      const readPage = (page:number):Promise<MessagePreviewResponse> => call('qce_preview', {
         scope: chat.scope,
-        peer: {chatType: chat.type === 'group' ? 2 : 1, peerUid: chat.id}, page, limit: 50,
+        peer: {chatType: chat.type === 'group' ? 2 : 1, peerUid: chat.id}, page, limit: filter.anchor===undefined?50:200,
         filter: {
           startTime: filter.start ? Date.parse(filter.start + ':00+08:00') : 0,
           endTime: filter.end ? Date.parse(filter.end + ':59.999+08:00') : 0,
           query: filter.query ?? '',
+          ...(filter.senderIds?.length ? {senderIds:filter.senderIds,excludeSenders:!!filter.excludeSenders} : {}),
         },
       })
+      let data = await readPage(page)
+      while (locate && generation===fetchGeneration.current && data.hasNext && page<data.totalPages &&
+        !data.messages.some(row=>filter.focusId?row.msgId===filter.focusId:Math.floor(row.msgTime)===Math.floor(filter.anchor!))) {
+        data = await readPage(++page)
+      }
       if(generation!==fetchGeneration.current)return
       const pages = Math.max(1, data.totalPages || 1)
       if (page > pages) return void fetchMessages(pages, filter)
+      setCurrentPage(page)
       setMessages(data.messages || [])
       setTotalCount(data.totalCount || 0)
       setTotalPages(pages)
@@ -151,7 +164,7 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
   },[revision])
 
   const applyFilter = (patch: PreviewFilter) => {
-    const next = {...appliedFilter, ...patch}
+    const next = {...appliedFilter, anchor:undefined, focusId:undefined, ...patch}
     setAppliedFilter(next)
     void fetchMessages(1, next)
   }
@@ -168,12 +181,17 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
       setMessages([])
       setTotalPages(1)
       setTotalCount(0)
-      setSearchQuery("")
       setError(null)
       setHasNext(false)
-      const initial = chat.initialFilter ?? {}
+      const initial = {...chat.initialFilter}
+      if (initial.anchor && Number.isFinite(initial.anchor)) {
+        const minute = (ts:number)=>messageTime(ts).slice(0,16).replace(' ', 'T')
+        initial.start = minute(initial.anchor-60)
+        initial.end = minute(initial.anchor+60)
+      }
+      setSearchQuery(initial.query||'')
       setAppliedFilter(initial)
-      void fetchMessages(1, initial)
+      void fetchMessages(1, initial, !!initial.start && !!initial.anchor)
     }
     return ()=>{fetchGeneration.current++}
   }, [open, chat])
@@ -184,15 +202,15 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
     <Dialog open={open} onOpenChange={next => { if (!next) onClose() }}>
       <DialogContent workspace frosted triggerShape={triggerShape} className="moect-chat-preview" aria-describedby={undefined}>
         {/* Header */}
-        <div className="px-6 py-4 flex items-center justify-between flex-shrink-0">
-          <div className="flex items-center gap-3">
+        <WorkspaceTitlebar backLabel="关闭预览">
+          <div className="flex min-w-0 items-center gap-3">
             <Avatar className="w-10 h-10 rounded-full">
               <AvatarFallback className="bg-muted text-muted-foreground rounded-full">
                 {chat.type === 'group' ? <Users className="w-4 h-4" /> : <User className="w-4 h-4" />}
               </AvatarFallback>
             </Avatar>
-            <div>
-              <DialogTitle className="text-base leading-tight">{chat.name}</DialogTitle>
+            <div className="min-w-0">
+              <DialogTitle className="truncate text-base leading-tight" title={chat.name}>{chat.name}</DialogTitle>
               <p className="text-xs text-muted-foreground">
                 {chat.type === 'group' ? '群聊' : '好友'}
                 <span aria-hidden className="mx-1 inline-block h-3 w-px translate-y-[2px] bg-current opacity-25" />
@@ -200,15 +218,7 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            aria-label="关闭预览"
-            onClick={onClose}
-            className="w-8 h-8 flex items-center justify-center text-muted-foreground hover:text-foreground hover:bg-black/[0.04] dark:hover:bg-white/[0.06] rounded-full transition-colors"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+        </WorkspaceTitlebar>
 
         {/* Filters - single compact row */}
         <div className="px-6 py-3 flex items-center gap-3 flex-shrink-0 flex-wrap">
@@ -217,12 +227,13 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
             endTime={appliedFilter.end}
             onChange={(start, end) => applyFilter({start, end})}
           />
+          {chat.type==='group' && <SenderPicker session={chat.id} scope={chat.scope} value={appliedFilter} onChange={applyFilter} disabled={loading}/>}
 
           {/* Divider */}
           <div className="w-px h-5 bg-black/[0.06] dark:bg-white/[0.06]" />
 
           {/* Search */}
-          <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+          <div className="flex items-center gap-2 flex-1 min-w-[180px]">
             <div className="flex-1 flex items-center gap-2 px-3 py-1.5 rounded-full">
               <Search className="w-3.5 h-3.5 text-muted-foreground/60" />
               <input
@@ -231,7 +242,7 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && handleSearch()}
-                className="flex-1 text-xs bg-transparent outline-none text-foreground placeholder:text-muted-foreground/60"
+                className="min-w-0 flex-1 text-xs bg-transparent outline-none text-foreground placeholder:text-muted-foreground/60"
               />
               {(searchQuery || appliedFilter.query) && (
                 <button aria-label="清除搜索" onClick={() => { setSearchQuery(""); applyFilter({query:""}) }}>
@@ -264,7 +275,7 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
 
             {!loading && !error && messages.length === 0 && (
               <div className="flex flex-col items-center justify-center py-20">
-                <p className="text-sm text-muted-foreground">{appliedFilter.query || appliedFilter.start || appliedFilter.end ? '没有找到匹配的消息' : '暂无消息'}</p>
+                <p className="text-sm text-muted-foreground">{appliedFilter.query || appliedFilter.senderIds?.length || appliedFilter.start || appliedFilter.end ? '没有找到匹配的消息' : '暂无消息'}</p>
               </div>
             )}
 
@@ -272,15 +283,18 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
               <div className="space-y-1">
                 {messages.map((msg, idx) => {
                   const text = msg.elements.map(element => element.textElement?.content || '').join('')
-                  if(msg.isSystem)return <div key={`${msg.msgId}-${idx}`} title={messageTime(msg.msgTime)} className="px-6 py-2 text-center text-xs text-muted-foreground/70 whitespace-pre-wrap [overflow-wrap:anywhere]">{messageText(text)}</div>
+                  const highlight = msg.msgId===target
+                  const marker = highlight ? 'bg-primary/10 ring-1 ring-inset ring-primary/40 rounded-xl' : ''
+                  if(msg.isSystem)return <div ref={highlight?focused:undefined} key={`${msg.msgId}-${idx}`} title={messageTime(msg.msgTime)} className={cn("px-6 py-2 text-center text-xs text-muted-foreground/70 whitespace-pre-wrap [overflow-wrap:anywhere]",marker)}>{messageText(text)}</div>
                   const isFromSelf = msg.sendType === 1
                   const title = typeof msg.richContent?.title === 'string' ? msg.richContent.title.trim() : ''
                   return (
                     <div
                       key={`${msg.msgId}-${idx}`}
+                      ref={highlight?focused:undefined}
                       className={cn(
                         "flex gap-3 px-4 py-3 rounded-xl transition-colors hover:bg-black/[0.02] dark:hover:bg-white/[0.02]",
-                        isFromSelf && "bg-black/[0.02] dark:bg-white/[0.02]"
+                        isFromSelf && !highlight && "bg-black/[0.02] dark:bg-white/[0.02]", marker
                       )}
                     >
                       <Avatar className="mr-2 w-8 h-8 flex-shrink-0 rounded-full">
@@ -298,7 +312,7 @@ export function MessagePreviewModal({ open, onClose, chat, triggerShape, onExpor
                             {messageTime(msg.msgTime).slice(5, 16)}
                           </span>
                         </div>
-                        {msg.richContent?.forward?<ForwardPreview record={msg.richContent.forward}/>:<div className="text-sm text-foreground/80 [overflow-wrap:anywhere] leading-relaxed">
+                        {msg.richContent?.forward?<ForwardPreview record={msg.richContent.forward}/>:<div data-chat-bubble={isFromSelf?'sent':'received'} className="text-sm text-foreground/80 [overflow-wrap:anywhere] leading-relaxed">
                           {msg.richContent?.media&&<LocalMediaPreview key={msg.msgId+':'+revision} hint={msg.richContent.media} onRefresh={onRefresh} refreshing={refreshing}/>}
                           {(!msg.richContent?.media||!/^\[(?:图片|动画表情|语音.*)\]$/.test(text))&&messageText(text)}
                           {title&&title!==text.trim()&&<span className="block mt-1 font-medium">{title}</span>}

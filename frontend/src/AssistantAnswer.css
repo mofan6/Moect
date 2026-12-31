@@ -1,0 +1,85 @@
+.assistant-answer {
+  --answer-ink:color-mix(in srgb,var(--foreground) 34%,var(--primary));
+  --answer-tint:color-mix(in srgb,var(--primary) 8%,transparent);
+  margin-top:18px;
+  min-width:0;
+  color:var(--foreground);
+  font-size:14px;
+  line-height:1.85;
+  overflow-wrap:anywhere;
+  user-select:text;
+  cursor:text;
+}
+.assistant-answer :is(h1,h2,h3,h4,h5,h6) {
+  position:relative;
+  margin:1.45em 0 .65em;
+  padding-inline-start:13px;
+  font-size:16px;
+  font-weight:650;
+  line-height:1.55;
+  text-wrap:pretty;
+}
+.assistant-answer :is(h1,h2,h3,h4,h5,h6)::before {
+  content:"";
+  position:absolute;
+  inset-inline-start:0;
+  top:.31em;
+  width:4px;
+  height:.93em;
+  border-radius:4px;
+  background:var(--primary);
+}
+.assistant-answer h1 {font-size:19px}
+.assistant-answer h2 {font-size:17px}
+.assistant-answer :is(h4,h5,h6) {font-size:15px}
+.assistant-answer p {margin:.72em 0;white-space:pre-line}
+.assistant-answer strong {font-weight:650;color:color-mix(in srgb,var(--foreground) 82%,var(--primary))}
+.assistant-answer :is(ul,ol) {margin:.7em 0;padding-inline-start:1.45em;list-style:revert}
+.assistant-answer li {padding-inline-start:.18em}
+.assistant-answer li::marker {color:var(--answer-ink);font-weight:600}
+.assistant-answer li+li {margin-top:.5em}
+.assistant-answer li :is(p,ul,ol) {margin-block:.34em}
+.assistant-answer .contains-task-list {padding-inline-start:0}
+.assistant-answer .task-list-item {list-style:none}
+.assistant-answer blockquote {
+  margin:1em 0;
+  padding:10px 14px;
+  background:var(--answer-tint);
+  border-inline-start:3px solid color-mix(in srgb,var(--primary) 62%,transparent);
+  border-radius:3px 12px 12px 3px;
+}
+.assistant-answer hr {border-color:var(--border);margin:1.3em 0}
+.assistant-answer pre,.assistant-answer-table {
+  overflow:auto;
+  overscroll-behavior:contain;
+  max-width:100%;
+  margin:1em 0;
+  border:1px solid var(--border);
+  border-radius:12px;
+}
+.assistant-answer code {padding:.12em .35em;border-radius:5px;background:var(--answer-tint);font: .92em/1.65 Consolas,monospace}
+.assistant-answer pre {background:var(--muted);padding:12px 14px;white-space:pre}
+.assistant-answer pre code {background:none;padding:0}
+.assistant-answer table {width:100%;font-size:13px;line-height:1.65;border-collapse:collapse}
+.assistant-answer :is(th,td) {padding:9px 12px;text-align:start;vertical-align:top;min-width:6em}
+.assistant-answer th {font-weight:600;background:var(--answer-tint)}
+.assistant-answer td {border-top:1px solid var(--border)}
+.assistant-answer :is(th,td)+:is(th,td) {border-inline-start:1px solid var(--border)}
+.assistant-answer .assistant-citation {
+  justify-content:center;
+  min-width:1.7em;
+  vertical-align:.08em;
+  line-height:1.7;
+  padding:0 .4em;
+  border-radius:1em;
+  background:color-mix(in srgb,var(--primary) 11%,transparent);
+  color:var(--answer-ink);
+  font-size:11px;
+  font-variant-numeric:tabular-nums;
+  transition:background-color .14s,color .14s;
+}
+.assistant-answer .assistant-citation:is(:hover,:focus-visible) {background:var(--primary);color:var(--primary-foreground)}
+.assistant-answer .assistant-citation:focus-visible {outline:2px solid var(--primary);outline-offset:2px}
+.assistant-answer .assistant-citation:active {background:var(--answer-ink);color:var(--primary-foreground)}
+.assistant-answer>:first-child,.assistant-answer blockquote>:first-child {margin-top:0}
+.assistant-answer>:last-child,.assistant-answer blockquote>:last-child {margin-bottom:0}

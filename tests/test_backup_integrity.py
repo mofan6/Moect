@@ -111,16 +111,30 @@ class BackupIntegrityTests(unittest.TestCase):
         return path
 
     def test_empty_wechat_message_db_is_skipped(self):
-        self.add_shard('biz_message_0.db', BIZ_METADATA)
+        self.add_shard('biz_message_0.db', ('TimeStamp',))
         self.add_shard('biz_message_1 (1).db', BIZ_METADATA)
         self.assert_count(12)
-        with closing(Archive(self.library)) as archive:
+        problems = {}
+        with closing(Archive(self.library, shard_errors=problems)) as archive:
+            self.assertEqual(problems, {})
             self.assertEqual(len(archive.data.msg_dbs), 2)
+
+    def test_damaged_timestamp_page_is_not_an_empty_biz_db(self):
+        path = self.add_shard('biz_message_0.db', ('TimeStamp',))
+        with closing(sqlite3.connect(path)) as db:
+            page_size = db.execute('PRAGMA page_size').fetchone()[0]
+            page = db.execute("SELECT rootpage FROM sqlite_master WHERE name='TimeStamp'").fetchone()[0]
+        with path.open('r+b') as stream:
+            stream.seek((page - 1) * page_size)  # Keep the catalog readable.
+            stream.write(b'\x00')
+        with self.assertRaisesRegex(ValueError, path.name):
+            Archive(self.library).close()
 
     def test_incomplete_shards_are_not_mistaken_for_empty_biz_dbs(self):
         for name, tables in (
             ('message_2.db', BIZ_METADATA),
-            ('biz_message_0.db', ('TimeStamp',)),
+            ('message_2.db', ('TimeStamp',)),
+            ('biz_message_0.db', ('TimeStamp', 'unrelated')),
             ('biz_message_0.db', ('wcdb_builtin_compression_record',)),
             ('biz_message_0.db', BIZ_METADATA + ('unrelated',)),
             ('biz_message_0.db', ()),
@@ -138,6 +152,7 @@ class BackupIntegrityTests(unittest.TestCase):
         self.shard.unlink()
         self.shard.with_name('message_0.db').unlink()
         self.add_shard('biz_message_0.db', BIZ_METADATA)
+        self.add_shard('biz_message_1.db', ('TimeStamp',))
         with self.assertRaises(ValueError):
             service.import_archive(self.base)
         self.assertEqual(service.library['root'], str(previous))

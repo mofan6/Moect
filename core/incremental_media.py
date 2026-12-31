@@ -125,6 +125,25 @@ def apply_patches(row, fixes):
         target.update(patch)
 
 
+def _improves_image(folder, old, found):
+    """Only replace a visible thumbnail when the local candidate is actually larger."""
+    from .resources import image_area
+    for resource in old.get('resources', ()):
+        if resource.get('role') != 'thumbnail' or resource.get('status') != 'available':
+            continue
+        name = resource['path']
+        if (not isinstance(name,str) or not name or any(c in name for c in '\\:\0')
+                or any(part in ('', '.', '..') for part in name.split('/'))):
+            raise ValueError(INVALID)
+        thumbnail = folder/name
+        if (not thumbnail.is_relative_to(folder) or thumbnail.resolve() != thumbnail
+                or is_link(thumbnail) or not thumbnail.is_file()):
+            raise ValueError(INVALID)
+        if found['resources'][0].get('_pixel_area', 0) <= image_area(thumbnail):
+            return False
+    return True
+
+
 def _replacement(row, found, prefix, summary):
     # Each old attachment was counted separately. A missing main is counted
     # once more, including when the old message already displayed a thumbnail.
@@ -145,7 +164,7 @@ def _replacement(row, found, prefix, summary):
 
 @contextmanager
 def watch_history(source, path, view, store, *, expected=None, prefix='', progress=None, patches=None,
-                  render_forward=None):
+                  render_forward=None, images_only=False):
     """Join ordered gaps to source rows. Hold one chunk, never a full conversation."""
     planned = {}
     session = view['session']
@@ -204,9 +223,13 @@ def watch_history(source, path, view, store, *, expected=None, prefix='', progre
         fixes = {}
         for trail, old, child in _candidates(store, record, message):
             target = (*position, trail)
+            if images_only and child['kind'] != 'image':
+                continue
             if applying and target not in expected:
                 continue
             found = store.enrich(child, depth=len(trail), repair=True)
+            if images_only and not applying and found and not _improves_image(folder or path.parent, old, found):
+                continue
             if found:
                 # Text-only voice repairs use the original audio stamp, with no exported file.
                 main = next(iter(found['resources']), {})
@@ -218,6 +241,11 @@ def watch_history(source, path, view, store, *, expected=None, prefix='', progre
                 if progress:
                     progress(len(planned))
         if fixes:
+            if notify := getattr(store,'on_repaired',None):
+                from copy import deepcopy
+                latest = deepcopy(record)
+                apply_patches(latest,fixes)
+                notify(message,latest)
             if document:
                 patches[position[1]] = fixes
             elif folder:

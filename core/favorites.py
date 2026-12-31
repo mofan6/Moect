@@ -27,6 +27,7 @@ from .streaming import json_line, write_archive_data
 from .game_emojis import game_image
 from wx4.game_emojis import from_hash
 from wx4.message_schema import voice_rows
+from wx4.voice import voice_extension
 from wx4.media import SIG_V1, SIG_V2, decode_dat, image_prefix
 from wx4.reader import ZSTD_MAGIC, decompress_zstd
 
@@ -99,7 +100,7 @@ def parse_favorite(row, name_of=lambda uid:uid):
             kind = (RECORD if typ==14 or depth else DIRECT).get(integer(node.get('datatype')),'other')
             fmt = value(node,'datafmt').lower().lstrip('.')
             # Old favorites and newer record envelopes can use different enums.
-            if fmt in ('silk','amr','wav','mp3','m4a'):kind='voice'
+            if fmt in ('silk','opus','opusraw','amr','wav','mp3','m4a'):kind='voice'
             elif fmt in ('mp4','mov','webm') or (integer(node.get('datatype'))==4 and value(node,'stream_weburl','stream_dataurl')):kind='video'
             elif node.find('weburlitem') is not None:kind='link'
             elif node.find('locitem') is not None:kind='location'
@@ -115,6 +116,14 @@ def parse_favorite(row, name_of=lambda uid:uid):
                         ('fullmd5','thumbfullmd5')},
                       '_format':fmt,
                       '_server':value(node,'fromnewmsgid') or (default_server if depth==0 else '')}
+            if node.find('finderFeed') is not None or node.find('finderfeed') is not None:
+                from wx4.channels import video_card
+                info, media = video_card(node)
+                if media:
+                    result.update(kind='video', title=info['author'] or result['title'],
+                                  text=info['description'] or result['text'])
+                    if media['main_hashes']:
+                        result['_media']['fullmd5'] = media['main_hashes'][0]
             if kind=='voice':
                 # Lookup stays inside this recording. A surrounding record can have many voices.
                 native = voice_transcript_text(node.find('voicetrans')) or voice_transcript_text(node.find('voicemsg/voicetrans'))
@@ -130,6 +139,8 @@ def parse_favorite(row, name_of=lambda uid:uid):
             return result
 
         nodes = root.findall('./datalist/dataitem')
+        if not nodes and typ == 20 and (root.find('finderFeed') is not None or root.find('finderfeed') is not None):
+            nodes = [root]
         item['blocks'] = [block(node) for node in nodes]
     if not item['title']:
         item['title'] = next((b['title'] for b in item['blocks'] if b['title']), '') or item['text'].split('\n')[0][:90] or item['type_name']+'收藏'
@@ -313,6 +324,10 @@ class FavoriteResources:
     def resolve(self, block):
         store=self.store;kind=block['kind'];hints=block['_media']
         if kind not in ATTACHMENTS:return
+        if kind=='video' and 'video' in store.skipped:
+            store.stats['skipped']+=1
+            block['notice']='已按导出设置跳过视频。'
+            return
         if kind=='voice':
             if 'audio' in store.skipped:
                 store.stats['skipped']+=1
@@ -341,6 +356,8 @@ class FavoriteResources:
                     continue
                 if source:
                     candidates.append((source,role,digest))
+        original=next(((p,d) for p,r,d in candidates if r=='main'),None)
+        original_ext='.silk' if kind=='voice' else None
         voice_seen=set()
         for path,role,digest in candidates:
             store.cancel();resource=None
@@ -349,6 +366,8 @@ class FavoriteResources:
                     if path.stat().st_size>16*1024*1024:continue
                     blob=path.read_bytes()
                 except OSError:continue
+                if original == (path,digest):
+                    original_ext=voice_extension(blob)
                 content_hash=hashlib.sha256(blob).hexdigest()
                 if content_hash in voice_seen:continue
                 voice_seen.add(content_hash)
@@ -374,7 +393,6 @@ class FavoriteResources:
                     if role=='main':return
                     break
             except (OSError,ValueError):continue
-        original=next(((p,d) for p,r,d in candidates if r=='main'),None)
         original_voice=None
         if kind=='voice':
             # A cache entry can be damaged while a different snapshot still
@@ -392,11 +410,11 @@ class FavoriteResources:
         if original:
             path,digest=original
             fmt=re.sub(r'[^a-zA-Z0-9]','',block.get('_format',''))[:12] or 'bin'
-            ext='.silk' if kind=='voice' else '.'+fmt
+            ext=original_ext or '.'+fmt
             block['resources'].append(store._copy(path,'original',extension=ext,status='unsupported',identity_source=digest))
         elif original_voice is not None:
             blob,digest=original_voice
-            block['resources'].append(store._copy(digest,'original',blob,'.silk',status='unsupported'))
+            block['resources'].append(store._copy(digest,'original',blob,voice_extension(blob),status='unsupported'))
         else:
             store.stats['missing']+=1
             block['notice']='本机未找到可用原文件。请在电脑微信打开或下载这条收藏的附件，再刷新并导出。'
@@ -556,6 +574,9 @@ def export_favorites(archive,library,payload,folder,assets,progress,cancel,statu
                 if store.voice_mode=='text' and block.get('voice_transcript_source'):continue
                 reason='unsupported' if block.get('_failure') or any(r.get('status')=='unsupported' for r in resources) else 'missing'
                 report[reason]+=1
+                if issue := payload.get('_issue'):
+                    issue(block['kind'],'thumbnail' if 'thumbnail' in roles else reason,
+                          block.get('title') or item['title'],item['create_time'],block.get('sender'))
                 if 'thumbnail' in roles:report['thumbnail_only']+=1
             store.report.write(json_line(report))
             progress(count,total)

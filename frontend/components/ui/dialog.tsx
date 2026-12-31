@@ -2,6 +2,7 @@
 
 import * as React from "react"
 import * as DialogPrimitive from "@radix-ui/react-dialog"
+import { ArrowLeft } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { WindowControls, WindowDragRegion } from "@/components/ui/window-controls"
 
@@ -117,7 +118,7 @@ export const DialogContent = React.forwardRef<
           "moect-centered-dialog fixed outline-none",
           nested ? "z-[103]" : "z-[101]",
           workspace
-            ? "moect-workspace-dialog top-14 bottom-4 flex flex-col rounded-2xl"
+            ? "moect-workspace-dialog inset-4 flex flex-col rounded-2xl"
             : "moect-dialog-reveal inset-0 m-auto h-fit w-full max-w-lg rounded-xl",
           className
         )}
@@ -158,12 +159,6 @@ export const DialogContent = React.forwardRef<
             frosted ? "frosted-surface frosted-dialog" : "bg-card shadow-[0_8px_30px_rgba(0,0,0,0.08)]",
           )} />
         </span>
-        {workspace && (
-          <div className="moect-workspace-titlebar absolute -top-14 flex h-12 items-center pr-4">
-            <WindowDragRegion />
-            <WindowControls />
-          </div>
-        )}
         {workspace ? (
           <div className="moect-dialog-reveal flex min-h-0 flex-1 flex-col">{children}</div>
         ) : scrollAreaClassName ? (
@@ -174,6 +169,27 @@ export const DialogContent = React.forwardRef<
   )
 )
 DialogContent.displayName = DialogPrimitive.Content.displayName
+
+// Both Back and the workspace close button follow the same dialog lifecycle.
+export function WorkspaceTitlebar({children, backLabel, className}: {
+  children: React.ReactNode
+  backLabel?: string
+  className?: string
+}) {
+  return (
+    <header className={cn("moect-workspace-titlebar flex h-[68px] shrink-0 items-center gap-3 pl-6 pr-4", className)}>
+      {backLabel && (
+        <DialogClose aria-label={backLabel} title={backLabel}
+          className="-ml-2 flex size-8 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent hover:text-foreground">
+          <ArrowLeft className="size-4" />
+        </DialogClose>
+      )}
+      {children}
+      <WindowDragRegion className="min-w-8" />
+      <WindowControls dialog />
+    </header>
+  )
+}
 
 export const DialogTitle = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Title>,

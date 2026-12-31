@@ -53,6 +53,16 @@ class AnnualHtmlTests(unittest.TestCase):
             self.assertNotIn(value, raw)
         return json.loads(raw)
 
+    def test_local_portraits_do_not_leave_the_viewer(self):
+        portraits = {'demo_lin':'data:image/jpeg;base64,YWJj'}
+        with patch('core.annual_group.local_portraits', return_value=portraits):
+            for session in (None, 'demo_lin'):
+                current = self.generate(session)
+                self.assertEqual(current['portraits'], portraits)
+                data = self.data(self.export(current))
+                self.assertNotIn('portraits', data['report'])
+                self.assertNotIn('data:image/', str(data))
+
     def test_back_to_personal_keeps_snapshot_and_never_reads_messages_again(self):
         personal = self.generate()
         pair = self.generate('demo_lin')

@@ -161,6 +161,60 @@ def _find(root, path):
     return None
 
 
+_CALL_TIME = re.compile(
+    r'(?:(?:通话时长|(?:call )?duration)\s*[:：]?\s*|^)([0-9]{1,5})[:：]([0-5][0-9])(?:[:：]([0-5][0-9]))?(?![\d:：])', re.I)
+_CALL_STATE = re.compile(
+    r'(?:对方|我方)?(?:已?在其[他它]设备上?)?(?:已?取消|已?拒绝|未接听|未接通|无人?应答|无人接听|忙线中?|正忙|通话中断|连接失败|呼叫失败|已挂断|已接听|已接通|已结束)'
+    r'|(?:missed(?: call)?|cancelled|canceled|declined|rejected|no answer|busy|answered on another device)', re.I)
+
+
+def _call_details(content, root):
+    """Only project call labels, never the room ID, participant list or raw XML."""
+    body = content.strip()[:16384]
+    if root is None and '<' in body:
+        # Some records are adjacent invite, extension and local-info elements.
+        fragments = re.sub(r'<\?xml[^>]*\?>', '', body, flags=re.I)
+        root = _xml('<call>' + fragments + '</call>')
+    fields = {}
+    if root is not None:
+        for node in root.iter():
+            key = node.tag.rsplit('}', 1)[-1].lower().replace('_', '')
+            if key in ('roomtype','invitetype','msg','displaycontent','diaplaycontent','duration') and node.text:
+                value = node.text.strip()
+                if value:
+                    fields[key] = value[:256]
+        body = fields.get('msg') or fields.get('displaycontent') or fields.get('diaplaycontent') or ''
+    elif '<' in body or '>' in body:
+        body = ''
+
+    modes = {'0':'视频', '1':'语音'}
+    mode = modes.get(fields.get('roomtype')) or modes.get(fields.get('invitetype'))
+    if not mode:
+        label = re.search(r'(语音|视频)通话|\b(voice|audio|video) call\b', body, re.I)
+        if label:
+            mode = label[1] or ('视频' if label[2].lower() == 'video' else '语音')
+    prefix = '[' + (mode or '音视频') + '通话]'
+    extra = {'call_type': 'video' if mode == '视频' else 'voice'} if mode else {}
+    state = _CALL_STATE.search(body)
+    span = _CALL_TIME.search(body)
+    duration = fields.get('duration', '')
+    detail = state[0] if state else ''
+    # A missed/cancelled call may still carry a stale duration or ring time.
+    if not state or detail in ('已接听','已接通','已结束','已挂断','通话中断'):
+        seconds = None
+        if span:
+            seconds = int(span[1])*60 + int(span[2])
+            if span[3] is not None:
+                seconds = seconds*60 + int(span[3])
+        elif re.fullmatch(r'[0-9]{1,6}', duration) and int(duration)>0:
+            seconds = int(duration)
+        if seconds is not None:
+            extra['call_seconds'] = seconds
+            hours, rest = divmod(seconds, 3600)
+            detail = '通话时长 ' + (f'{hours:02d}:' if hours else '') + f'{rest//60:02d}:{rest%60:02d}'
+    return {'kind':'voip', 'text':prefix + (' ' + detail if detail else ''), 'extra':extra}
+
+
 def transfer_details(root):
     pay=_find(root,'wcpayinfo')
     subtype=_txt(pay,'paysubtype').strip()
@@ -330,6 +384,17 @@ def message_db_name(name):
     return match[1] + '.db' if match else None
 
 
+def _empty_biz_shard(con, tables):
+    # 压缩记录表可能不存在。仅对这两种空库检查数据页，避免把损坏的库当作空库。
+    if tables not in ({'TimeStamp'}, {'TimeStamp', 'wcdb_builtin_compression_record'}):
+        return False
+    try:
+        row = con.execute('PRAGMA quick_check(1)').fetchone()
+        return row is not None and row[0] == 'ok'
+    except sqlite3.Error:
+        return False
+
+
 def _same_database(first, second):
     # Compare just conflicting names. Equal main files can have different uncommitted pages.
     for suffix in ('-wal', '-journal', ''):
@@ -456,7 +521,7 @@ class Wx4Data:
             con = self._open(rel)
             if shard:
                 tables = self.tables_of(con)
-                if shard.startswith('biz_message_') and tables == {'TimeStamp', 'wcdb_builtin_compression_record'}:
+                if shard.startswith('biz_message_') and _empty_biz_shard(con, tables):
                     continue
                 physical = {t for t in tables if re.fullmatch(r'(?:Biz)?Msg_[0-9a-f]{32}', t)}
                 conflicts = {t for t in physical if t.startswith('BizMsg_') and t[3:] in physical}
@@ -823,7 +888,8 @@ class Wx4Data:
         msg.update(self._describe(msg, root))
         if for_stats:
             return msg
-        msg['_media'] = self._media_hints(root)
+        if '_media' not in msg:
+            msg['_media'] = self._media_hints(root)
         # Keep source references internal. Binary protobuf fields often contain
         # ASCII hashes/relative filenames which are lost by hex-only matching.
         msg['_resource_source'] = content + '\n' + reference_text(r['packed_info_data'])
@@ -880,8 +946,7 @@ class Wx4Data:
             out['extra'].update(location_details(root))
             out["text"] = "[位置] " + ' · '.join(v for v in (out['extra'].get('title'),out['extra'].get('description')) if v)
         elif mtype == 50:
-            out["kind"] = "voip"
-            out["text"] = "[音视频通话]"
+            return _call_details(content, root)
         elif mtype in (10000,10002):
             out["kind"] = "system"
             out["text"] = self._system_text(root, content, self.name_of)
@@ -992,6 +1057,20 @@ class Wx4Data:
             out['extra']['miniprogram'] = {
                 k: _txt(mini, p) for k,p in [('username','username'),('appid','appid'),
                 ('page_path','pagepath'),('icon_url','weappiconurl'),('version','version')]}
+
+        if sub_i in (10, 48, 51, 62):
+            from .channels import video_card
+            card = video_card(root)
+            if card and root.find('finderLive') is None:
+                info, media = card
+                out['extra']['finder'] = info
+                out['extra']['title'] = info['author'] or title
+                out['extra']['description'] = info['description'] or desc
+                words = (out['extra']['title'], out['extra']['description'])
+                out.update(kind='appmsg', text='[视频号] ' + ' · '.join(dict.fromkeys(v for v in words if v)))
+                if media:
+                    out.update(kind='video', _media=media)
+                return out
 
         if sub_i == 57:
             refer = _find(root, "refermsg")

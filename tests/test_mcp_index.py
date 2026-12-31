@@ -41,6 +41,24 @@ class IndexTests(unittest.TestCase):
             pages += 1
             self.assertLess(pages, 30)
 
+    def test_call_details_refresh_older_search_index(self):
+        library=fixture(self.root,count=12)
+        with closing(sqlite3.connect(self.root/'message/message_0.db')) as db,db:
+            db.execute(f'UPDATE "{GROUP}" SET local_type=50, message_content=? WHERE local_id=1',
+                       ('<VoIPBubbleMsg><room_type>0</room_type><msg>通话时长 12:34</msg></VoIPBubbleMsg>',))
+        with closing(Archive(library)) as archive:
+            sessions=archive.sessions()
+            with patch.object(index,'CALL_TEXT_VERSION','before'),patch('wx4.reader._call_details',
+                    return_value={'kind':'voip','text':'[音视频通话]','extra':{}}):
+                index.sync(self.db,archive,sessions)
+            args=self.db,archive,sessions,{},'all','视频通话] 通话时长',2,None
+            self.assertFalse(index.search(*args)[0])
+            changes=index.sync(self.db,archive,sessions)
+            self.assertTrue(index.search(*args)[0])
+            if sqlite3.sqlite_version_info >= (3,43):
+                self.assertEqual(changes['reused'],11)
+            self.assertEqual(index.sync(self.db,archive,sessions)['reused'],12)
+
     def test_search_and_analysis_match_the_live_reader_across_pages_and_scopes(self):
         library = fixture(self.root, count=18)
         for path in (self.root/'message').glob('message_*.db'):

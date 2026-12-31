@@ -11,14 +11,20 @@ RESERVED = {'annual-report', 'violet', 'blue', 'cyan', 'green', 'orange', 'rose'
 
 def validate_id(key):
     if (not isinstance(key, str) or not re.fullmatch('[a-z][a-z0-9-]{2,39}', key)
-            or key in CATALOG or key in RESERVED or re.fullmatch(r'con|prn|aux|nul|(?:com|lpt)[0-9]', key)):
+            or key.startswith('plus-') or key in CATALOG or key in RESERVED or re.fullmatch(r'con|prn|aux|nul|(?:com|lpt)[0-9]', key)):
         raise ValueError('插件 ID 应为 3–40 位小写字母、数字或连字符，须以字母开头，并避开保留名称。')
 
 
 def validate_compatibility(rule):
     """Optional in v1. Limits are inclusive and apply to Moect, not the plugin version."""
-    if not isinstance(rule, dict) or rule.keys() - {'api', 'minMoect', 'maxMoect'}:
+    if not isinstance(rule, dict) or rule.keys() - {'api', 'minMoect', 'maxMoect', 'platforms'}:
         raise ValueError('请检查 compatibility 中声明的接口与 Moect 版本范围。')
+    if 'platforms' in rule:
+        systems = rule['platforms']
+        if (not isinstance(systems, list) or not 1 <= len(systems) <= 16 or
+                any(not isinstance(s, str) or not re.fullmatch('[a-z][a-z0-9-]{1,31}', s) for s in systems)
+                or len(set(systems)) != len(systems)):
+            raise ValueError('请检查插件支持的平台列表。')
     api = rule.get('api', 1)
     if type(api) is not int or not 1 <= api <= 65535:
         raise ValueError('插件接口版本必须为正整数。')

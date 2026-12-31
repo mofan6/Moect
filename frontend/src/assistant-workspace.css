@@ -1,0 +1,74 @@
+.assistant-workspace .assistant-compose,.assistant-workspace .assistant-sources {
+  display:flex; flex-direction:column; min-height:0; overflow:hidden; padding:0;
+}
+.assistant-workspace .assistant-scroll {padding:20px 22px;overscroll-behavior:contain;min-width:0;scrollbar-gutter:stable}
+.assistant-compose .assistant-save-scope,.assistant-question-preview {
+  font-size:13px; line-height:1.55; padding:12px 14px; border-radius:14px; margin-bottom:16px;
+  background:color-mix(in srgb,var(--primary) 7%,transparent);
+}
+.assistant-question-preview{display:flex;gap:8px;align-items:baseline;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
+.assistant-question-preview svg{align-self:flex-start;margin-top:2px;color:var(--primary)}
+.assistant-workspace .assistant-input-field {margin:18px 0 0;gap:8px}
+.assistant-input-field textarea.plus-input {resize:vertical;line-height:1.7;min-height:74px;max-height:28vh;field-sizing:content}
+.assistant-workspace .assistant-range{display:flex;gap:14px 20px;flex-wrap:wrap;margin:18px 0 0}
+.assistant-range>div{max-width:100%;display:flex;flex-direction:column;align-items:flex-start;gap:7px}
+.assistant-range label{font-size:13px;font-weight:520}
+.assistant-range .plus-input{height:var(--pill-height);padding-block:0;border-radius:var(--pill-radius)}
+.assistant-range moect-date-range,.assistant-range>div>div{max-width:100%}
+.assistant-compose .assistant-hint{color:var(--muted-foreground);font-size:12px;line-height:1.65;margin-top:10px}
+.assistant-privacy {border-top:1px solid var(--border);padding-top:13px;margin-top:16px}
+.assistant-privacy-title {display:flex;gap:8px;align-items:center;width:100%;text-align:left;min-height:32px;font-size:13px;cursor:pointer}
+.assistant-privacy-title strong {white-space:nowrap;font-weight:550}
+.assistant-privacy-title :first-child {color:var(--primary);flex-shrink:0}
+.assistant-privacy-title span {font-size:12px;color:var(--muted-foreground)}
+.assistant-privacy-title :last-child {margin-left:auto;flex-shrink:0;transition:transform .2s ease}
+.assistant-privacy-title[aria-expanded=true] :last-child {transform:rotate(180deg)}
+.assistant-privacy-title:hover strong{color:var(--primary)}
+.assistant-privacy .selection-checkbox {max-width:100%;text-align:left;font-size:13px}
+.assistant-method {display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;line-height:1.65;margin-top:14px}
+.assistant-method>span:first-child{font-weight:550}
+.assistant-method>span:last-child{flex:1 1 160px}
+.assistant-actionbar,.assistant-source-head,.assistant-result-toolbar,.assistant-selection-actions,.assistant-examples {
+  display:flex;align-items:center;flex-wrap:wrap;gap:10px;
+}
+.assistant-actionbar{padding:14px 20px;border-top:1px solid var(--border);color:var(--muted-foreground);font-size:12px;line-height:1.6}
+.assistant-actionbar>p svg{color:var(--primary)}
+.assistant-actionbar>button{flex-shrink:0}
+.assistant-selection-actions {border-top:1px solid var(--border);font-size:12px;padding-top:12px;margin-top:8px;gap:8px}
+.assistant-selection-actions button {color:var(--primary);display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+.assistant-selection-actions button:disabled{opacity:.5;cursor:default}
+.assistant-selection-actions button:hover:not(:disabled){text-decoration:underline;text-underline-offset:3px}
+.assistant-workspace .assistant-session .selection-checkbox {width:100%;justify-content:flex-start}
+.assistant-examples {gap:6px;margin-top:10px}
+.assistant-examples button {display:inline-flex;align-items:center;background:color-mix(in srgb,var(--primary) 7%,transparent);border:1px solid transparent;cursor:pointer;padding:5px 11px;border-radius:18px;line-height:1.5;font-size:12px}
+.assistant-examples button:hover {border-color:color-mix(in srgb,var(--primary) 40%,transparent);background:color-mix(in srgb,var(--primary) 11%,transparent)}
+.assistant-examples button:active {background:color-mix(in srgb,var(--primary) 18%,transparent)}
+.assistant-result-toolbar{margin-bottom:12px;gap:8px 14px}
+.assistant-source-head{padding:12px 20px;min-height:54px;justify-content:space-between;border-bottom:1px solid var(--border)}
+.assistant-workspace .assistant-source[tabindex]:focus {scroll-margin:10px}
+.assistant-workspace .assistant-presets .pill-trigger {min-width:0;max-width:100%}
+.assistant-presets .pill-trigger span{overflow:hidden;text-overflow:ellipsis}
+.assistant-workspace .assistant-footer {min-width:0;overflow-wrap:anywhere}
+.assistant-workspace .assistant-footer>button {flex-shrink:0}
+@media(max-width:880px),(max-height:680px){
+  .assistant-workspace .assistant-scroll{padding:14px 16px}
+  .assistant-actionbar,.assistant-source-head{padding:10px 14px}
+  .assistant-workspace .assistant-range{margin-top:12px;gap:12px}
+  .assistant-workspace .assistant-input-field{margin-top:12px}
+  .assistant-workspace .assistant-input-field textarea{min-height:64px}
+  .assistant-privacy{margin-top:12px;padding-top:9px}
+}
+@media(max-width:560px){
+  .assistant-split .assistant-compose,.assistant-results.has-answer .assistant-sources{flex:none;overflow:visible}
+  .assistant-split .assistant-scroll,.assistant-results.has-answer .assistant-scroll{flex:none;overflow:visible}
+}
+
+.reply-panel h4 {display:flex;align-items:center;gap:7px;margin:20px 0 10px;font-size:13px;font-weight:600}
+.reply-panel h4 svg {color:var(--primary)}
+.reply-panel p {font-size:12px;line-height:1.7;color:var(--muted-foreground);margin-top:8px}
+.reply-context,.reply-patterns span {background:color-mix(in srgb,var(--primary) 8%,transparent);overflow-wrap:anywhere}
+.reply-context {padding:14px 16px;margin-top:12px;border-radius:16px 16px 16px 4px;max-height:22vh;overflow:auto;white-space:pre-wrap;user-select:text;font-size:14px;line-height:1.75}
+.reply-patterns {display:flex;flex-wrap:wrap;gap:7px}
+.reply-patterns span {padding:5px 10px;border-radius:13px;font-size:12px}
+.reply-panel .reply-editor {display:block;margin-top:14px;resize:vertical;min-height:100px;height:clamp(110px,23vh,280px);max-height:44vh;padding:14px 16px;font-size:15px;line-height:1.85}
+.reply-panel .segment-viewport {max-width:100%}
