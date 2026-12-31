@@ -119,7 +119,8 @@ class FinderData(Wx4Data):
         super().__init__(str(self.base), 'iphone:' + account, account_dir=str(self.base),
                          identity_from=identity_from)
 
-    def _scan_dbs(self, shard_errors=None, excluded_shards=()):
+    def _scan_dbs(self, shard_errors=None, excluded_shards=(), listed=()):
+        # Finder uses its own manifest and account scope, independent of the desktop shard list.
         for relative in self.files:
             if not ACCOUNT_DB.fullmatch(relative):
                 continue
