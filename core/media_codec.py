@@ -16,6 +16,7 @@ from Cryptodome.Cipher import AES
 from PIL import Image, UnidentifiedImageError
 from .avatars import image_type
 from .paths import app_data_root, atomic_write_bytes
+from wx4.voice import OPUS_HEADER, ogg_opus
 from wx4.media import (SIG_V1,SIG_V2,V1_KEY,dat_layout,decode_dat,
                        image_prefix,infer_xor_key,find_dat_aes_key,decrypt_dat_prefix,read_dat_key_probe)
 
@@ -439,7 +440,7 @@ class MediaCodec:
         self.audio_reason = ''
 
     def audio(self,blob,destination):
-        """Decode WeChat's SILK packets to portable, mono PCM WAV audio.
+        """Decode SILK, OPUS_RAW_V1 and ordinary audio to mono PCM WAV.
 
         FFmpeg does not decode Tencent SILK. Validate packet boundaries before
         calling the native SILK decoder; never label the original as playable.
@@ -502,18 +503,30 @@ class MediaCodec:
                 self.audio_reason='silk_decode_failed'
                 destination.unlink(missing_ok=True)
                 return None
-        # Some imported archives contain an ordinary audio stream instead.
+        # FFmpeg decodes Opus, but cannot demux WeChat's packet envelope.
+        input_options = []
+        expected_frames = None
+        if blob.startswith(OPUS_HEADER):
+            try:
+                blob, samples = ogg_opus(blob, self.cancel)
+            except ValueError:
+                self.audio_reason = 'invalid_opus_packets'
+                return None
+            input_options = ['-xerror', '-f', 'ogg']
+            expected_frames = samples // 2  # 48 kHz Ogg clock to 24 kHz WAV
         with tempfile.TemporaryDirectory(prefix='moect-audio-') as tmp:
             source=Path(tmp)/'voice';source.write_bytes(blob)
             try:
                 code,_=self._run(['-loglevel','error','-protocol_whitelist','file,pipe',
-                    '-i',str(source),'-vn','-ac','1','-ar','24000','-c:a','pcm_s16le',str(destination)],45)
+                    *input_options,'-i',str(source),'-vn','-ac','1','-ar','24000','-c:a','pcm_s16le',str(destination)],45)
                 if code==0 and destination.is_file():
                     with wave.open(str(destination),'rb') as result:
-                        if result.getnframes()>0:return destination
+                        frames = result.getnframes()
+                        if frames and (expected_frames is None or frames == expected_frames):
+                            return destination
             except (OSError,TimeoutError,wave.Error):pass
         destination.unlink(missing_ok=True)
-        self.audio_reason='audio_conversion_failed'
+        self.audio_reason = 'opus_decode_failed' if expected_frames is not None else 'audio_conversion_failed'
         return None
 
     def _run(self,args,timeout=45):

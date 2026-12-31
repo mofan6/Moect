@@ -7,6 +7,7 @@ from pathlib import Path
 from wx4.reader import Wx4Data, backup_uri, database_files, message_db_name
 from wx4.message_schema import message_table, session_rows
 from .avatars import AvatarStore
+from .sharing import sender_matches
 
 # Match SQLite's native ORDER BY across shards, including damaged timestamps.
 _TIME_ORDER = {type(None): 0, int: 1, float: 1, str: 2, bytes: 3}
@@ -126,6 +127,7 @@ class Archive:
         options = options or {}
         query = options.get('query', '').strip().casefold()
         kind = options.get('kind', 'all')
+        filter_members = bool(options.get('sender_ids'))
         start = source_check.start if source_check and source_check.start is not None else options.get('start')
         rows = self._raw(session, descending, before, start, options.get('end'))
         if source_check is not None:
@@ -143,6 +145,8 @@ class Archive:
                     msg = self.data.message_fields(row, names, session, sort_key[1], for_stats=True)
                 else:
                     msg = self.data._build_msg(row, names, session, sort_key[1], for_export=for_export)
+                if filter_members and not sender_matches(msg, options):
+                    continue
                 if kind != 'all' and msg.get('kind') != kind:
                     continue
                 if query and query not in (msg.get('text', '') + ' ' + msg.get('sender', '')).casefold():
@@ -164,7 +168,7 @@ class Archive:
 
     def numbered_page(self, session, options, page, limit):
         offset=(page-1)*limit
-        if options.get('query') or options.get('kind','all')!='all':
+        if options.get('query') or options.get('sender_ids') or options.get('kind','all')!='all':
             result=[];total=0
             for msg in self.messages(session,options,descending=True):
                 if offset<=total<offset+limit: result.append(msg)

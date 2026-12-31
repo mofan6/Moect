@@ -37,7 +37,7 @@ def owner(library):
 
 
 def eligible(options, packaging):
-    return (not packaging.get('zip') and not options.get('demo')
+    return (not packaging.get('zip') and not options.get('demo') and not options.get('selected')
             and options.get('format') in ('html', *documents.FORMATS) and options.get('kind', 'all') == 'all'
             and not options.get('query', '').strip())
 
@@ -282,7 +282,7 @@ class ArchiveUpdate:
         self.manifest = manifest
 
 
-def inspect_session(path, raw, account, archive, cancel, batch_media=None, document=None):
+def inspect_session(path, raw, account, archive, cancel, batch_media=None, document=None, *, images_only=False):
     if document:
         count, saved = document
         stamp = _stamp(path)
@@ -307,9 +307,10 @@ def inspect_session(path, raw, account, archive, cancel, batch_media=None, docum
             manifest['reports'] = [[manifest['exported_at'], 'resource-report.jsonl']]
         stamps = {'':asset_stamp}
     info = manifest['incremental']
-    source = SourceCheck.from_manifest(manifest)
+    # Image maintenance must never expand either boundary of the user's archive.
+    source = SourceCheck.from_manifest(manifest, 'repair' if images_only else 'both')
     # Unfiltered previews only need new row counts, not rendered text or attachment metadata.
-    include_system = manifest['export_options']['include_system_messages']
+    include_system = images_only or manifest['export_options']['include_system_messages']
     messages = (source.pending(archive._raw(username, start=source.start), cancel, archive, username)
                 if include_system else archive.messages(username, cancel=cancel, for_export=True, source_check=source))
     repairs = {}
@@ -317,7 +318,7 @@ def inspect_session(path, raw, account, archive, cancel, batch_media=None, docum
         if may_have_gaps(manifest):
             store = stack.enter_context(closing(ResourceStore(archive.data, username, path.parent, cancel,
                 options=manifest['export_options'], remote_media=False, batch_media=batch_media, probe=True)))
-            repairs = stack.enter_context(watch_history(source, path, manifest, store))
+            repairs = stack.enter_context(watch_history(source, path, manifest, store, images_only=images_only))
         counts = Counter(source.is_before for msg in messages if include_system or not is_system_message(msg))
     before, after = counts[True], counts[False]
     row = dict(path=path, manifest=manifest, before=before, after=after, both=before+after, repairs=repairs)
@@ -355,7 +356,7 @@ def inspect_session(path, raw, account, archive, cancel, batch_media=None, docum
 LINK = re.compile(r'(<li><a href="([^/"]+)/index\.html">[^<]*</a><span>)[0-9]+( 条(?: · HTML)?</span></li>)'.encode())
 
 
-def inspect(path, library, archive, cancel):
+def inspect(path, library, archive, cancel, *, images_only=False):
     raw = index_bytes(path)
     account = owner(library)
     batch = '<title>聊天记录归档</title>'.encode() in raw and b'<li><a href="' in raw
@@ -384,7 +385,8 @@ def inspect(path, library, archive, cancel):
             cancel()
             try:
                 content = None if docs else index_bytes(entry) if batch else raw
-                rows.append(inspect_session(entry, content, account, archive, cancel, shared, docs.get(entry)))
+                rows.append(inspect_session(entry, content, account, archive, cancel, shared, docs.get(entry),
+                                            images_only=images_only))
             except ValueError as exc:
                 if batch:
                     raise ValueError(f'{entry.parent.name} · {exc}') from exc

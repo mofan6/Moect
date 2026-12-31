@@ -23,13 +23,13 @@ def open_item(target, *, reveal=False):
 _keychain_lock = threading.Lock()
 
 
-def keychain_password(value, decrypt=False):
+def keychain_password(value, decrypt=False, *, account='zip-password-v1'):
     """Keep the wrapping key in the login keychain and only ciphertext in config."""
     import Security as sec
     query = {
         sec.kSecClass: sec.kSecClassGenericPassword,
         sec.kSecAttrService: 'io.github.mofan6.moect',
-        sec.kSecAttrAccount: 'zip-password-v1',
+        sec.kSecAttrAccount: account,
     }
     with _keychain_lock:
         status, key = sec.SecItemCopyMatching({**query, sec.kSecReturnData: True}, None)

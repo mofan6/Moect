@@ -31,6 +31,59 @@ UI=BASE/'ui-qce'
 
 
 class Api:
+    _exit_allowed = False
+    _tray = None
+    _ready = False
+
+    def _request_close(self, force=False):
+        from threading import Thread
+        def request():
+            if sys.platform == 'darwin':
+                self._window.restore()
+            event = 'moect-exit' if force else 'moect-close'
+            self._window.run_js(f"window.dispatchEvent(new Event('{event}'))")
+        Thread(target=request, daemon=True).start()
+
+    def _background(self):
+        if sys.platform != 'win32':
+            self._window.minimize()
+            return
+        from System import Action
+        from System.Windows.Forms import ContextMenuStrip, MouseButtons, NotifyIcon
+        def install():
+            form = self._window.native
+            def show(*_):
+                form.Show()
+                form.Activate()
+                self._tray.Visible = False
+            def leave(*_):
+                show()
+                self._request_close(True)
+            if self._tray is None:
+                menu = ContextMenuStrip()
+                menu.Items.Add('显示主窗口').Click += show
+                menu.Items.Add('退出软件').Click += leave
+                self._tray = NotifyIcon()
+                self._tray.Icon = form.Icon
+                self._tray.Text = 'Moect · 单击打开窗口'
+                self._tray.ContextMenuStrip = menu
+                def clicked(sender, event):
+                    if event.Button == MouseButtons.Left:
+                        show()
+                self._tray.MouseClick += clicked
+                def dispose(*_):
+                    self._tray.Visible = False
+                    self._tray.Dispose()
+                    menu.Dispose()
+                form.FormClosed += dispose
+            self._tray.Visible = True
+            form.Hide()
+        try:
+            self._window.native.Invoke(Action(install))
+        except Exception:
+            self._window.minimize()
+
+
     def __init__(self, service):
         self._service = service
         self._window = self._frame = None
@@ -52,6 +105,18 @@ class Api:
             payload=payload or {}
             check_request_size(action, payload)
             svc=self._service;window=self._window
+            if action == 'window_ready':
+                self._ready = True
+            if action == 'window_background':
+                self._background()
+                return {'result': True}
+            if action == 'window_close':
+                status = svc.call('close_status', {})
+                if not payload.get('confirmed') and (status['planned'] or status['busy']):
+                    return {'result': False}
+                self._exit_allowed = True
+                window.destroy()
+                return {'result': True}
             if action in ('window_startup', 'window_ready'):
                 return {'result': self._startup(action) if self._startup else None}
             if MAC:
@@ -80,7 +145,6 @@ class Api:
                 elif action=='window_minimize':window.minimize()
                 elif action=='window_maximize':
                     window.restore() if self._frame.isMaximized() else window.maximize()
-                elif action=='window_close':window.destroy()
                 elif action!='window_state':raise ValueError('不支持的窗口操作')
                 return {'result':{'maximized':self._frame.isMaximized()}}
             if action == 'plugin_import':
@@ -126,6 +190,7 @@ class Api:
                 launch_item(web_url(payload.get('url')));result={'ok':True}
             elif action=='update_apply':
                 result=svc.online.prepare_apply()
+                self._exit_allowed = True
                 window.destroy()
             elif action=='mcp_config':
                 executable=Path(sys.executable)
@@ -240,9 +305,14 @@ def run_window(args, service):
         window.events.loaded += connect_webkit
     else:window.events.before_show+=api._install_frame
     def closing():
-        if any(t['status'] in ('running','queued') for t in service.config['tasks']):
-            if not window.create_confirmation_dialog('退出软件','仍有任务正在处理，退出会取消任务。是否退出？'):return False
-        return True
+        if api._exit_allowed or args.smoke:
+            return True
+        if not api._ready:
+            status = service.call('close_status', {})
+            return not (status['planned'] or status['busy']) or window.create_confirmation_dialog(
+                '退出软件', '退出会中断当前任务并暂停定时计划。是否退出？')
+        api._request_close()
+        return False
     window.events.closing+=closing
     window.events.closed+=service.shutdown
     def launch():

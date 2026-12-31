@@ -76,6 +76,66 @@ class ExportPipelineTests(unittest.TestCase):
         export_index(self.root, [dict(name='群<&>' * 900, path=str(page), format='html', count=0)])
         self.assertEqual(incremental.locate(self.root), page.resolve())
 
+    def test_calls_keep_visible_details_across_formats(self):
+        import zipfile
+        import zstandard
+        library = fixture(self.root/'db', count=4)
+        table = Wx4Data.msg_table_for(SESSION)
+        video = ('<voipmsg><VoIPBubbleMsg><room_type>0</room_type>'
+                 '<msg><![CDATA[通话时长 12:34]]></msg><roomid>PRIVATE</roomid></VoIPBubbleMsg></voipmsg>')
+        voice = ('friend:\n<voipinvitemsg><invite_type>1</invite_type></voipinvitemsg>'
+                 '<voipextinfo/><voiplocalinfo><duration>83</duration>'
+                 '<diaplay_content>对方已取消</diaplay_content></voiplocalinfo>')
+        with closing(sqlite3.connect(self.root/'db/message/message_0.db')) as db, db:
+            db.execute(f'UPDATE "{table}" SET local_type=50, message_content=? WHERE local_id=1',(video,))
+            db.execute(f'UPDATE "{table}" SET local_type=?, compress_content=? WHERE local_id=3',
+                       (2**32+50,zstandard.ZstdCompressor().compress(voice.encode())))
+        with closing(Archive(library)) as archive:
+            for fmt in sorted(FORMATS):
+                with self.subTest(fmt=fmt):
+                    dest=self.root/fmt
+                    dest.mkdir()
+                    output=export_session(archive,archive.sessions()[0],dict(format=fmt,quickExport=True),
+                                          dest,ASSETS,lambda _:None,lambda:None)
+                    path=Path(output['path'])
+                    if fmt=='sqlite':
+                        with closing(sqlite3.connect(path)) as db:
+                            text=str(db.execute(f'SELECT * FROM "{table}"').fetchall())
+                    elif fmt=='xlsx':
+                        with zipfile.ZipFile(path) as book:
+                            text=book.read('xl/worksheets/sheet1.xml').decode()
+                    elif fmt=='html':
+                        text=(path.parent/'c000001.js').read_text('utf-8')
+                        rows=json.loads(text.removeprefix('window.__wxChunk=').removesuffix(';'))
+                        calls=[row for row in rows if row['kind']=='voip']
+                        self.assertEqual(calls[0]['extra'],dict(call_type='video',call_seconds=754))
+                        self.assertEqual(calls[1]['extra'],dict(call_type='voice'))
+                    else:
+                        text=path.read_text('utf-8-sig')
+                    self.assertIn('[视频通话] 通话时长 12:34',text.replace('\\',''))
+                    self.assertIn('[语音通话] 对方已取消',text.replace('\\',''))
+                    self.assertNotIn('PRIVATE',text)
+                    self.assertNotIn('voipinvitemsg',text)
+
+    def test_call_fallbacks_never_invent_a_duration_or_show_machine_fields(self):
+        from wx4.reader import _call_details, _xml
+        for text,expected,seconds in [
+            ('<voipmsg><voipinvitemsg><roomtype>1</roomtype></voipinvitemsg>'
+             '<voipbubblemsg><msg>通话时长：01:02:03</msg></voipbubblemsg></voipmsg>',
+             '[语音通话] 通话时长 01:02:03',3723),
+            ('<voiplocalinfo><duration>61</duration></voiplocalinfo>','[音视频通话] 通话时长 01:01',61),
+            ('[视频通话] 对方无应答','[视频通话] 对方无应答',None),
+            ('未接听 通话时长 15:01','[音视频通话] 未接听',None),
+            ('通话时长 10:90','[音视频通话]',None),
+            ('<voipmsg><room_type>8</room_type><msg>已拒绝</msg></voipmsg>','[音视频通话] 已拒绝',None),
+            ('<voipmsg><msg>broken<id>123','[音视频通话]',None),
+            ('<voipmsg><roomid>1234</roomid></voipmsg>','[音视频通话]',None),
+            ('','[音视频通话]',None)]:
+            with self.subTest(expected=expected):
+                row=_call_details(text,_xml(text))
+                self.assertEqual(row['text'],expected)
+                self.assertEqual(row['extra'].get('call_seconds'),seconds)
+
     def test_unreadable_times_do_not_hide_the_actual_export_range(self):
         library = fixture(self.root/'db', count=10)
         table = Wx4Data.msg_table_for(SESSION)

@@ -252,6 +252,43 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(self.state()['installed'])
         self.request.assert_not_called()
 
+    def test_unlisted_install_failure_is_reported_after_card_disappears(self):
+        key = 'plus-test'
+        spec = dict(id=key, name='示例插件', version='1.0.0', type='theme', paid=True, files={}, size=1)
+        self.host._restore(key, spec)
+        self.host.plus_catalog[key] = spec
+        self.assertIsNone(self.svc.state()['plus']['pluginFailure'])
+
+        def withdraw():
+            self.host.plus_catalog.pop(key)
+            return True
+
+        with patch.object(self.host.access, 'require'), patch.object(self.host, '_refresh_plus', side_effect=withdraw), \
+             patch.object(self.host.access, 'download') as download:
+            self.svc.call('plugin_install', {'id': key})
+            self.wait()
+            download.assert_not_called()
+        self.assertNotIn(key, self.host.states)
+        failure = self.svc.state()['plus']['pluginFailure']
+        self.assertEqual(failure, dict(id=key, name=spec['name'], error=plugins.WITHDRAWN, serial=1))
+        self.assertEqual(self.svc.state()['plus']['pluginFailure'], failure)
+        self.assertIsNone(plugins.Plugins(self.svc).failure)
+
+    def test_changed_paid_download_is_not_misreported_as_corruption(self):
+        key = 'plus-test'
+        spec = dict(id=key, name='示例插件', version='1.0.0', type='theme', paid=True, files={}, size=1, sha256='a'*64)
+        self.host._restore(key, spec)
+        self.host.plus_catalog[key] = spec
+        reason = '付费插件已更新或下架，请刷新后重试。'
+        with patch.object(self.host.access, 'require'), patch.object(self.host, '_refresh_plus', return_value=True), \
+             patch.object(self.host.access, 'download', side_effect=ValueError(reason)):
+            for serial in (1, 2):
+                self.svc.call('plugin_install', {'id': key})
+                self.wait()
+                self.assertEqual(self.host.states[key]['error'], reason)
+                self.assertEqual(self.svc.state()['plus']['pluginFailure']['serial'], serial)
+                self.assertFalse((self.host.root/key).exists())
+
     def test_official_online_install_requires_fresh_listing(self):
         self.prepare_update()
         self.act('uninstall')
@@ -269,7 +306,7 @@ class PluginTests(unittest.TestCase):
                 return self.fetch.return_value
             raise TimeoutError()
         self.fetch.side_effect = respond
-        with patch.object(self.svc.online, 'check'):
+        with patch.object(self.svc.online, 'check'), patch.object(plugins.plus, 'fetch', return_value=None) as paid:
             self.svc.call('online_check', {})
             self.fetch.assert_not_called()
             self.svc.call('online_check', {'startup': True})
@@ -278,6 +315,7 @@ class PluginTests(unittest.TestCase):
                 self.svc.call('online_check', {'startup': True})
                 self.svc.call('state', {})
             self.wait()
+        paid.assert_called_once()
         self.assertCountEqual([call.args[0].split('/plugins/')[-1] for call in self.fetch.call_args_list],
                               ['catalog-v1.json', *(key+'/v1.json' for key in plugins.CATALOG)])
         self.fetch.side_effect = TimeoutError()
@@ -289,6 +327,89 @@ class PluginTests(unittest.TestCase):
         self.assertTrue(self.state()['checkError'])
         self.assertEqual(self.state()['updateVersion'], '1.0.1')
         self.request.assert_not_called()
+
+    def test_older_official_import_immediately_recovers_update(self):
+        original = self.package.read_bytes()
+        self.prepare_update()
+        self.act('check')
+        self.wait()
+        self.act('uninstall')
+        self.wait()
+        self.assertEqual(self.state()['version'], '1.0.1')
+        self.package.write_bytes(original)
+        self.host.import_path(self.package)
+        self.wait()
+        self.assertEqual((self.state()['version'],self.state()['updateVersion']), ('1.0.0','1.0.1'))
+        self.act('update', version='1.0.1')
+        self.wait()
+        self.assertEqual(self.state()['version'], '1.0.1')
+        self.assertFalse(self.state()['updateVersion'])
+
+    def test_startup_check_during_local_install_is_not_discarded(self):
+        self.prepare_update()
+        self.act('uninstall')
+        self.wait()
+        self.write_zip(self.contents)
+        entered, release = threading.Event(), threading.Event()
+        verify = plugins.verify_files
+        def hold(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return verify(*args, **kwargs)
+        with patch.object(plugins, 'verify_files', side_effect=hold), patch.object(self.host,'_refresh_catalog',return_value=True):
+            self.host.import_path(self.package)
+            try:
+                self.assertTrue(entered.wait(3))
+                self.host.start()
+                deadline = time.monotonic() + 3
+                while self.host.pending and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertFalse(self.host.pending)
+                self.fetch.assert_called_once()
+            finally:
+                release.set()
+            self.wait()
+        self.assertEqual(self.state()['updateVersion'], '1.0.1')
+
+    def test_check_all_retries_after_partial_outage_and_checks_every_source_once(self):
+        self.prepare_update()
+        with patch.object(self.host, '_refresh_catalog', return_value=False) as catalog, \
+             patch.object(self.host, '_refresh_plus', return_value=True) as store:
+            before = self.svc.call('plugin_refresh', {})
+            self.wait()
+            state = self.svc.state()['plus']
+            self.assertGreater(state['checkedAt'], before['checkedAt'])
+            self.assertTrue(state['refreshPartial'])
+            self.assertFalse(state['refreshOK'])
+            self.assertEqual(self.state()['updateVersion'], '1.0.1')
+            catalog.return_value = True
+            self.svc.call('plugin_refresh', {})
+            self.wait()
+            self.assertTrue(self.svc.state()['plus']['refreshOK'])
+            self.assertEqual([catalog.call_count,store.call_count,self.fetch.call_count], [2,2,2])
+
+    def test_missing_public_channel_never_reports_up_to_date(self):
+        with patch.object(self.svc.online, 'configured', False), patch.object(self.host,'_refresh_plus',return_value=True):
+            with self.assertRaises(ValueError):
+                self.act('check')
+            self.svc.call('plugin_refresh', {})
+            self.wait()
+            self.assertTrue(self.svc.state()['plus']['refreshPartial'])
+
+    def test_incompatible_native_paid_update_is_not_offered(self):
+        key = 'plus-zipformer'
+        base = dict(id=key, version='1.0.0', type='voice', paid=True, files={})
+        self.host._restore(key, base)
+        self.host.states[key].update(installed=True)
+        spec = dict(base, version='1.0.1', files={'runtime/linux-x64/test.so':(123,'fixture')})
+        with patch.object(plugins, 'runtime_tag', return_value='win-x64'):
+            self.host._apply_plus(1, '', {key:spec}, plugins.plus.access.Offer())
+            self.assertNotIn(key, self.host.offers)
+            self.assertFalse(self.host.states[key]['updateVersion'])
+            self.assertIn('架构', self.host.states[key]['updateIssue'])
+            self.host._apply_plus(2, '', {key:dict(spec, files={'runtime/win-x64/test.dll':(123,'fixture')})}, plugins.plus.access.Offer())
+            self.assertEqual(self.host.states[key]['updateVersion'],'1.0.1')
+            self.assertFalse(self.host.states[key]['updateIssue'])
 
     def test_manual_check_joins_slow_startup_request(self):
         entered, release = threading.Event(), threading.Event()

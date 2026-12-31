@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 from .avatars import AvatarStore,image_type
 from .finder_backup import FinderData
 from wx4.message_schema import message_table, name_map, optional_rows
+from wx4.voice import voice_extension
 from .media_codec import ImageKeys,MediaCodec,media_type,encrypted_media_variants,is_flac_message
 from wx4.reader import reference_text,_xml,normalize_local_type
 from wx4.game_emojis import describe_game,from_hash
@@ -101,10 +102,11 @@ def digest_stem(stem):
 
 
 def image_area(path):
-    """Only break ties between equally ranked files. Read headers, never inflate pixels here."""
+    """Read headers from a file or a rendered image without inflating its pixels."""
+    from io import BytesIO
     from PIL import Image
     try:
-        with path.open('rb') as stream:
+        with (BytesIO(path) if isinstance(path,bytes) else path.open('rb')) as stream:
             if not image_type(stream.read(16)):
                 return 0
             stream.seek(0)
@@ -435,7 +437,33 @@ class ResourceStore:
             msg['_media'] = dict(hints, thumbnail_hashes=sorted(thumbs))
         return source+'\n'+'\n'.join(text for text,_ in rows)
 
+    def _channel_files(self, msg, hashes, identifier):
+        if hashes:
+            yield from self._indexed_candidates(msg, hashes)
+        if not re.fullmatch(r'[0-9]{10,24}', identifier):
+            return
+        # A numeric identifier is meaningful only inside this account's Channels cache.
+        self._index()
+        rows = self.index.execute(f'SELECT path FROM ({self._files()}) WHERE stem=?', (identifier,))
+        matches = set()
+        root = (Path(self.data.account_dir())/'cache').absolute()
+        for path, in rows:
+            p = Path(path).absolute()
+            if (p.is_relative_to(root) and p.suffix.lower() in ('.mp4','.mov','.m4v','.webm') and
+                    any(x.lower() in ('finder','finderfeed','channels') for x in p.relative_to(root).parts[:-1])):
+                matches.add(p)
+        if len(matches) == 1:
+            yield matches.pop()
+
     def _candidates(self,msg):
+        # A card can also carry unrelated account icons, thumbnails and URL hashes.
+        # Only the selected video node can identify a local playback file.
+        if msg.get('kind') == 'video' and msg.get('extra',{}).get('finder'):
+            hashes = (msg.get('_media') or {}).get('main_hashes', [])
+            identifier = msg['extra']['finder'].get('object_id','')
+            if not hashes and not re.fullmatch(r'[0-9]{10,24}', identifier):
+                return ()
+            return self._channel_files(msg, hashes, identifier)
         record_paths = self._record_candidates(msg)
         kind = msg.get('kind')
         forwarded = msg.get('_forward_item')
@@ -579,7 +607,10 @@ class ResourceStore:
             raise AttachmentWriteError('附件写入失败，请检查目标文件夹的剩余空间和写入权限后重试。') from error
         self.stats[status]+=1
         name=Path(source).stem+ext if extension else Path(source).name
-        return {'kind':category,'path':dest.relative_to(self.out).as_posix(),'name':name,'status':status,'role':role}
+        item = {'kind':category,'path':dest.relative_to(self.out).as_posix(),'name':name,'status':status,'role':role}
+        if self.probe and not self.preview and category=='image' and isinstance(blob,bytes):
+            item['_pixel_area'] = image_area(blob)
+        return item
 
     def preserve_attachment(self, source):
         # A retained file is already counted in the archive's resource summary.
@@ -848,11 +879,11 @@ class ResourceStore:
                       else self.data.voice_blobs(self.session, msg.get('server_id')))
         for checked, blob in enumerate(candidates, 1):
             self.cancel()
-            if checked == 1:
-                first = blob
             diagnostics['candidates_checked'] = checked
             wav = self.codec.audio(blob, Path(self.tmp.name)/'playback.wav')
             if not wav:
+                if first is None:
+                    first = blob, self.codec.audio_reason
                 continue
             if repair:
                 msg['_media_stamp'] = hashlib.sha256(blob).digest()
@@ -862,9 +893,9 @@ class ResourceStore:
                 resources.append(self._copy(wav,'audio',extension='.wav',identity_source=identity))
             return text_only
         if first and not repair:
-            diagnostics['reason'] = self.codec.audio_reason
+            blob, diagnostics['reason'] = first
             if not text_only:
-                resources.append(self._copy(identity,'original',first,'.silk',status='unsupported'))
+                resources.append(self._copy(identity,'original',blob,voice_extension(blob),status='unsupported'))
         return False
 
     def enrich(self,msg,depth=0,*,repair=False):
@@ -975,10 +1006,16 @@ class ResourceStore:
                             fallback=(source,status);fallback_diagnostics={**self.keys.diagnostics,'reason':self.keys.reason}
                             image_diagnostics=fallback_diagnostics
                     elif kind=='video':
+                        if msg.get('extra',{}).get('finder'):
+                            with read_cached(source.open,'rb') as stream:
+                                detected = media_type(read_cached(stream.read,64))
+                            if not detected or not detected[1].startswith('video/'):
+                                continue
                         converted=self.codec.video(source,Path(self.tmp.name)/'playback.mp4')
                         if converted:
                             resources.append(self._copy(converted,'video',extension='.mp4',identity_source=source));break
-                        if fallback is None:fallback=(source,'unsupported')
+                        if fallback is None and not msg.get('extra',{}).get('finder'):
+                            fallback=(source,'unsupported')
                     else:
                         size = info.st_size
                         document = msg if msg.get('_forward_item') else None
@@ -1039,6 +1076,8 @@ class ResourceStore:
                 msg['resource_notice']='图片超过 128 MB，已跳过该文件，保留消息。'
             elif msg.get('_media_failure')=='ambiguous_filename':
                 msg['resource_notice']='找到多个同名附件，无法确认对应文件，已保留消息。'
+            if kind=='video' and msg.get('extra',{}).get('finder') and status=='missing':
+                msg['resource_notice']='未找到可播放的视频号原视频，已保留分享信息。'
             if oversized_preview and status=='missing':
                 msg['resource_notice']='这段音频较大，请导出 HTML 后在对话里播放。'
             if kind=='voice' and status=='missing':
@@ -1050,6 +1089,8 @@ class ResourceStore:
                 reason=audio_diagnostics.get('reason')
                 msg['resource_notice']={
                     'invalid_audio_size':'语音数据为空或超过转换大小限制，已保留原始文件。',
+                    'invalid_opus_packets':'Opus 语音包不完整或封装暂不支持，已保留原始文件。',
+                    'opus_decode_failed':'Opus 语音未能完整解码，已保留原始文件。',
                     'invalid_silk_packets':'SILK 语音数据不完整或封装暂不支持，已保留原始文件。',
                     'silk_decoder_unavailable':'SILK 语音解码组件未能加载，已保留原始文件。',
                     'silk_decode_failed':'SILK 语音解码未成功，已保留原始文件。',

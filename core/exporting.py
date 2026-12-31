@@ -15,6 +15,7 @@ from .version import VERSION,APP_NAME
 from .incremental_media import gap, watch_history
 from . import incremental_json
 from .export_options import export_preferences,is_system_message
+from .sharing import entry_matches, prepare_sessions, redactor, sender_matches
 from .themes import theme_archive,archive_viewer_template,archive_theme
 from .inline_faces import ArchiveFaces
 from .sqlite_export import ARCHIVE_NAME, write_sqlite_session
@@ -268,10 +269,24 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
     fmt = options.get('format', 'html')
     if fmt not in FORMATS:
         raise ValueError('不支持的导出格式')
+    preferences = export_preferences(options)
+    members = preferences.pop('sender_ids', None)
+    if members:
+        options = dict(options, sender_ids=members, exclude_senders=preferences.pop('exclude_senders'))
+    privacy = preferences.get('privacy_mode')
+    entries = options.get('_entries')
+    if entries is not None and not entries:
+        raise ValueError('请先选择需要导出的消息。')
+    if update and (privacy or members or entries):
+        raise ValueError('脱敏或指定成员、消息的导出不支持增量更新。')
+    if privacy and '_alias' not in session:
+        session, = prepare_sessions([session], preferences)
+    masker = redactor(archive, session) if privacy else None
+    destination = session['_alias'] if privacy else session['username']
     title = session['display']
     partial = bool(options.get('_partial'))
     notice = PARTIAL_NOTICE if partial else ''
-    stem = safe_name(title) + '_' + hashlib.sha256(session['username'].encode()).hexdigest()[:8]
+    stem = safe_name(title) + '_' + hashlib.sha256(destination.encode()).hexdigest()[:8]
     count = 0
     first_time = last_time = None
     prefix = update.prefix if update else ''
@@ -282,7 +297,6 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
     else:
         out = folder / (stem if fmt == 'html' else stem+'_assets')
     out.mkdir(exist_ok=True)
-    preferences=export_preferences(options)
     if fmt == 'sqlite':
         preferences['include_avatars'] = False
     # Batches already run several independent sessions under the shared CPU/memory limit.
@@ -291,13 +305,15 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
         resources = None
         if hasattr(archive, 'data'):
             resources = ResourceStore(archive.data, session['username'], out, cancel, status, preferences,
-                                      remote_media=preferences['allow_remote_media'], batch_media=batch_media,
+                                      remote_media=preferences['allow_remote_media'] and not (
+                                          update and update.source.direction == 'repair'), batch_media=batch_media,
                                       write=write, media_folder='media' if fmt=='sqlite' else 'resources',
-                                      transcribe=transcribe)
+                                      report=not privacy, transcribe=transcribe)
             stack.callback(resources.close)
 
         def repair_history(render_forward=None):
             if update and update.repairs:
+                resources.on_repaired = getattr(options.get('_issue'),'repaired',None)
                 stack.enter_context(watch_history(update.source, update.path, update.previous, resources,
                                                  expected=update.repairs, prefix=prefix, progress=update.progress,
                                                  patches=update.patches, render_forward=render_forward))
@@ -316,27 +332,37 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
         def records():
             nonlocal first_time, last_time, processed
             for msg in messages:
+                if entries and not entry_matches(msg, entries):
+                    continue
+                if members and not resources and not sender_matches(msg, options):
+                    continue
                 if not preferences['include_system_messages'] and is_system_message(msg):continue
                 # Invalid timestamps become 0 and can sort before or after dated rows.
                 if stamp := msg['create_time']:
                     first_time = first_time or stamp
                     last_time = stamp
                 message = resources.enrich(msg) if resources else msg
+                if issue := options.get('_issue'):
+                    issue(msg, message)
                 processed += 1
-                yield message
-        meta = dict(application=APP_NAME, version=VERSION, session=session['username'],
+                yield masker.project(message) if masker else message
+        meta = dict(application=APP_NAME, version=VERSION, session=destination,
                     theme=archive_theme(options.get('_theme')),
                     name=title, exported_at=datetime.now(WECHAT_TIME_ZONE).replace(tzinfo=None).isoformat(timespec='seconds'),
                     time_zone=WECHAT_TIME_ZONE.tzname(None),
                     export_options=preferences,
                     demo=bool(options.get('demo')), filters={k: options[k] for k in ('query','kind','start','end') if k in options})
+        if privacy or members or entries:
+            meta['filters']['selected'] = True
+        if privacy:
+            meta['filters'].pop('query', None)
         if partial:
             meta['partial'] = True
         # Like QCE's text exporter, source iteration is separate from rendering; each
         # record is released immediately after writing. HTML rotates bounded chunks.
         if fmt == 'sqlite':
             path = out/ARCHIVE_NAME
-            count = write_sqlite_session(path, session, records(), readable_text, progress, cancel,
+            count = write_sqlite_session(path, {'username':destination,'display':title}, records(), readable_text, progress, cancel,
                                          partial_notice=notice, voice_text_only=preferences.get('voice_transcription') == 'text')
         elif fmt in incremental_json.FORMATS:
             path = folder / (update.path.name if prefix else stem + '.' + fmt)
@@ -422,13 +448,19 @@ def export_session(archive, session, options, folder, viewer_assets, progress, c
                     if count % 200 == 0: progress(count)
         cancel()
         progress(count)
+        if not count and (entries or members):
+            raise ValueError('没有符合当前筛选条件的消息，请检查选中的群成员、时间范围或关键词。')
+        if (entries and count != len(entries) and not members and not options.get('query')
+                and options.get('kind','all')=='all' and not {'start','end'}.intersection(options)
+                and preferences['include_system_messages']):
+            raise ValueError('部分所选消息已变化，请重新搜索后再导出。')
         result = dict(name=title, count=count, path=str(path), format=fmt,
                       start_time=first_time,end_time=last_time,
                       resource_summary=resources.stats if resources else {})
         if partial:
             result['partial'] = True
         if fmt == 'sqlite':
-            result['sqlite_session'] = session['username']
+            result['sqlite_session'] = destination
     # The asynchronous writer and the resource report must be closed before hashing.
     if update:
         if status:

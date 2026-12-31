@@ -110,15 +110,19 @@ async function openOverview(){
   }
 }
 
+export function finishFailedStartup(){
+  window.clearTimeout(watchdog)
+  clearSplash()
+  void call('window_ready').catch(()=>{})
+}
+
 export function useStartupScreen(){
   const [phase,setPhase]=useState<'loading'|'painting'|'visible'|'failed'>('loading')
   const overviewLoaded=useCallback((ok=true)=>setPhase(ok?'painting':'failed'),[])
   useEffect(()=>{
     if(phase==='failed'){
       // Keep the retry button accessible without starting onboarding or background polling.
-      window.clearTimeout(watchdog)
-      clearSplash()
-      void call('window_ready').catch(()=>{})
+      finishFailedStartup()
       return
     }
     if(phase!=='painting')return

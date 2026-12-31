@@ -9,7 +9,7 @@ const titleText='MCP接口教程'
 type LaunchConfig={command:string;args:string[]}
 const example:LaunchConfig=isMac?{command:'/Applications/Moect.app/Contents/MacOS/Moect',args:['--mcp']}:{command:'D:/Apps/Moect/MoectMCP.exe',args:[]}
 
-function McpConfigExample(){
+export function McpConfigExample(){
   const [config,setConfig]=useState<LaunchConfig|null>()
   const [copyStatus,setCopyStatus]=useState('')
 
@@ -76,13 +76,21 @@ export function McpTutorial({open,onOpenChange}:{open:boolean;onOpenChange:(open
                 <p className="text-muted-foreground">用 <code>list_conversations</code> 找会话，<code>read_messages</code> 读消息。跨会话搜索用 <code>search_history</code>，统计用 <code>analyze_history</code>。试着问「上周哪些好友提到过报价？各列两条原话」。</p>
               </li>
               <li>
+                <h3 className="mb-1 text-sm font-semibold">使用年报、媒体库和知识库</h3>
+                <p className="text-muted-foreground">先在插件页开启对应年报。用 <code>annual_report</code> 查看年报统计或群时间线，<code>discover_messages</code> 按会话、类型和发言人找消息。在全局搜索的「知识库」点「AI 助手」→「复制提问」，粘贴到已连接 Moect 的客户端即可查看回答，无需安装本机模型。分组、群成员和已开启的联系人变化记录也能查询。</p>
+              </li>
+              <li>
+                <h3 className="mb-1 text-sm font-semibold">检查归档或发起操作</h3>
+                <p className="text-muted-foreground">用 <code>list_exports</code> 和 <code>inspect_export</code> 查询附件明细、校验归档。导出默认脱敏，可按成员或消息选择。导出、暂停、续导和修改分组时，请打开 Moect，在右下角点击「查看请求」，核对后再确认。请求两分钟后失效。</p>
+              </li>
+              <li>
                 <h3 className="mb-1 text-sm font-semibold">加快重复查询</h3>
                 <p className="text-muted-foreground">搜索和统计会自动缓存近期结果。记录很多时，可让 AI 用 <code>sync_index</code> 建立索引，之后会随快照更新。用 <code>index_status</code> 查看占用。索引和缓存可能包含聊天片段，在设置里点击「清理过期快照与缓存」可一并删除，清理后按需重新建索引。</p>
               </li>
             </ol>
             <aside className="mt-5 rounded-xl border bg-card px-4 py-3 text-xs leading-relaxed text-muted-foreground">
               <h3 className="mb-1 text-sm font-semibold text-foreground">控制 AI 能读到的内容</h3>
-              <p>MCP 不修改聊天记录，默认可查全部会话，包括已隐藏的会话。要限制范围，在 <code>args</code> 中为每个允许的会话添加一组 <code>"--session", "会话 ID"</code>。如果使用的是在线模型，客户端可能会把读到的聊天文本发给模型服务。</p>
+              <p>MCP 不修改聊天记录，只查询当前账号的未隐藏会话。要限制范围，在 <code>args</code> 中为每个允许的会话添加一组 <code>"--session", "会话 ID"</code>。限定会话后，助手不能修改分组或控制批量任务。如果使用的是在线模型，客户端可能会把读到的聊天文本发给模型服务。</p>
             </aside>
           </div>
         </main>

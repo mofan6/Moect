@@ -1,6 +1,6 @@
 import {useEffect, useRef, useState} from 'react'
 import {SegmentedControl} from '@/components/ui/segmented-control'
-import {BookOpen, Calendar, ChevronDown, Search, User, Users, X} from 'lucide-react'
+import {BookOpen, Calendar, ChevronDown, Search, User, Users, UsersRound, X} from 'lucide-react'
 import {PillDropdown} from '@/components/ui/pill-dropdown'
 import {Button} from '@/components/ui/button'
 import {Dialog, DialogContent, DialogTitle, DialogDescription} from '@/components/ui/dialog'
@@ -10,14 +10,15 @@ import {toast} from '@/components/ui/toast'
 import {call,sourceLabel} from './native'
 
 type Friend={username:string;display:string;years:number[]}
-type Mode='personal'|'pair'
+type Mode='personal'|'pair'|'group'
 type HomeControls={years:number[];year:number;select:(year:number)=>void;mode:Mode;selectMode:(mode:Mode)=>void}
-type Picker={list:Friend[];year:number;select:(id:string)=>void}
-type Props={scope?:string;onSaved:()=>void;onConnect:()=>void;onPreview:(id:string,year:number,day?:string)=>void;onExport:(id:string,year:number)=>void}
+type Picker={group:boolean;list:Friend[];year:number;select:(id:string)=>void}
+type Props={style?:React.CSSProperties;scope?:string;personalEnabled?:boolean;groupEnabled?:boolean;onSaved:()=>void;onConnect:()=>void;onPreview:(id:string,year:number,day?:string)=>void;onExport:(id:string,year:number)=>void}
 let sequence=0
 
-export function AnnualPage({scope,onConnect,onPreview,onExport,onSaved}:Props) {
+export function AnnualPage({style,scope,personalEnabled=true,groupEnabled=false,onConnect,onPreview,onExport,onSaved}:Props) {
   const surface=useRef<HTMLDivElement>(null)
+  const updateGroup=useRef<((enabled:boolean)=>void)|undefined>(undefined)
   const [home,setHome]=useState<HomeControls>()
   const [picker,setPicker]=useState<Picker>()
   const [query,setQuery]=useState('')
@@ -43,12 +44,14 @@ export function AnnualPage({scope,onConnect,onPreview,onExport,onSaved}:Props) {
     style.textContent=reportStyle
     const root=document.createElement('main')
     shadow.replaceChildren(style,root)
-    mountReport(root,{
+    setHome(undefined);setPicker(undefined)
+    updateGroup.current=mountReport(root,{
+      personalEnabled,groupEnabled,
       signal:lifetime.signal, cancel,
       options:()=>request('annual_options'),
       homeControls:setHome,
       generate:(params:object)=>request('annual_report',params),
-      pick:(list:Friend[],year:number,select:Picker['select'])=>{setQuery('');setLimit(100);setPicker({list,year,select})},
+      pick:(list:Friend[],year:number,select:Picker['select'],group:boolean)=>{setQuery('');setLimit(100);setPicker({list,year,select,group})},
       preview:(id:string,year:number,day?:string)=>actions.current.onPreview(id,year,day),
       exportYear:(id:string,year:number)=>actions.current.onExport(id,year),
       save:async(params:{reportId:string;png?:string})=>{
@@ -57,20 +60,26 @@ export function AnnualPage({scope,onConnect,onPreview,onExport,onSaved}:Props) {
       },
       error:(message:string)=>toast.error(message),
     })
-    return ()=>{lifetime.abort();cancel();shadow.replaceChildren()}
-  },[scope,onSaved])
+    return ()=>{updateGroup.current=undefined;lifetime.abort();cancel();shadow.replaceChildren()}
+  },[scope,onSaved,personalEnabled])
+  useEffect(()=>{
+    if(!groupEnabled)setPicker(prev=>prev?.group?undefined:prev)
+    updateGroup.current?.(groupEnabled)
+  },[groupEnabled])
   if(!scope)return <div className="grid h-full place-content-center justify-items-center gap-4 p-8 text-center">
     <BookOpen className="size-9 text-primary"/><h2 className="font-semibold">打开会话归档，回顾这一年</h2>
     <Button className="rounded-full" onClick={onConnect}>{sourceLabel}</Button>
   </div>
+  const kind=picker?.group?'群聊':'好友'
   const term=query.trim().toLowerCase()
   const choices=picker?.list.filter(f=>!term||f.display.toLowerCase().includes(term)||f.username.toLowerCase().includes(term))
   return <>
-    <div ref={surface} className="block flex-1 min-h-0 min-w-0 overflow-hidden">
-      {home&&<SegmentedControl slot="mode" label="年报类型" value={home.mode} onChange={home.selectMode}
+    <div ref={surface} data-annual="" data-skin={style&&'--skin-pattern' in style?'':undefined} style={{'--moect-art-content':'none','--moect-illustration':'none','--moect-motion':'none','--moect-corner':'initial',...style} as React.CSSProperties} className="block flex-1 min-h-0 min-w-0 overflow-hidden">
+      {home&&personalEnabled&&<SegmentedControl<Mode> slot="mode" label="年报类型" value={home.mode} onChange={home.selectMode}
         options={[
           {value:'personal',label:<><User size={17} strokeWidth={1.7}/>个人年报</>},
           {value:'pair',label:<><Users size={17} strokeWidth={1.7}/>双人年报</>},
+          ...(groupEnabled?[{value:'group' as const,label:<><UsersRound size={17} strokeWidth={1.7}/>群聊年报</>}]:[]),
         ]}/>}
       {home&&<PillDropdown frosted align="start" value={String(home.year)}
         menuClassName="min-w-0 w-[var(--radix-dropdown-menu-trigger-width)] max-h-[min(214px,var(--radix-dropdown-menu-content-available-height))] overscroll-contain [&_[role=menuitem]]:h-[34px]"
@@ -83,17 +92,17 @@ export function AnnualPage({scope,onConnect,onPreview,onExport,onSaved}:Props) {
     </div>
     <Dialog open={!!picker} onOpenChange={open=>{if(!open)setPicker(undefined)}}>
       <DialogContent frosted className="flex max-h-[min(76vh,34rem)] w-[calc(100%_-_2rem)] max-w-md flex-col gap-4 p-6">
-        <div className="flex items-center justify-between"><DialogTitle>选择好友</DialogTitle>
+        <div className="flex items-center justify-between"><DialogTitle>选择{kind}</DialogTitle>
           <Button size="icon" variant="ghost" aria-label="关闭" onClick={()=>setPicker(undefined)}><X/></Button></div>
-        <DialogDescription>仅显示 {picker?.year} 年有聊天记录的好友</DialogDescription>
-        <label className="flex items-center gap-2 rounded-full bg-primary/6 px-4 py-2.5 text-sm"><Search className="size-4 text-muted-foreground"/><input autoFocus aria-label="搜索好友" placeholder="搜索昵称、备注或账号" value={query} onChange={e=>{setQuery(e.target.value);setLimit(100)}} className="min-w-0 flex-1 bg-transparent outline-none"/></label>
+        <DialogDescription>仅显示 {picker?.year} 年有聊天记录的{kind}</DialogDescription>
+        <label className="flex items-center gap-2 rounded-full bg-primary/6 px-4 py-2.5 text-sm"><Search className="size-4 text-muted-foreground"/><input autoFocus aria-label={'搜索'+kind} placeholder={picker?.group?'搜索群名或群号':'搜索昵称、备注或账号'} value={query} onChange={e=>{setQuery(e.target.value);setLimit(100)}} className="min-w-0 flex-1 bg-transparent outline-none"/></label>
         <div className="min-h-0 overflow-y-auto overscroll-contain" key={term}>
           {choices?.slice(0,limit).map(f=><button key={f.username} className="flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left hover:bg-primary/8 focus-visible:bg-primary/8" onClick={()=>{setPicker(undefined);picker?.select(f.username)}}>
             <span className="grid size-9 shrink-0 place-items-center rounded-full bg-primary/10 text-primary">{Array.from(f.display)[0]}</span>
             <span className="min-w-0"><b className="block truncate text-sm font-medium">{f.display}</b><span className="block truncate text-xs text-muted-foreground">{f.username}</span></span>
           </button>)}
-          {!choices?.length&&<p className="py-6 text-center text-sm text-muted-foreground">没有匹配的好友</p>}
-          {!!choices&&choices.length>limit&&<Button className="w-full" variant="ghost" onClick={()=>setLimit(n=>n+100)}>显示更多好友</Button>}
+          {!choices?.length&&<p className="py-6 text-center text-sm text-muted-foreground">没有匹配的{kind}</p>}
+          {!!choices&&choices.length>limit&&<Button className="w-full" variant="ghost" onClick={()=>setLimit(n=>n+100)}>显示更多{kind}</Button>}
         </div>
       </DialogContent>
     </Dialog>

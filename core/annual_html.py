@@ -5,16 +5,26 @@ from html import escape
 import json
 
 from .exporting import safe_name
-from .themes import theme_archive
+from .themes import archive_theme, theme_archive
 
 
 _COMMON = ('year', 'mode', 'total', 'sent', 'received', 'unknown', 'characters', 'night',
            'first', 'last', 'activeDays', 'days', 'streak', 'peak', 'months', 'hours',
-           'weekdays', 'heatmap', 'types', 'words', 'emojis')
+           'weekdays', 'heatmap', 'types', 'words', 'emojis', 'styles', 'calls')
+
+
+def _freeze(stem, data, display):
+    # Raw-text HTML elements end at </script> even inside a quoted JSON value.
+    return stem, json.dumps(dict(report=data, display=display, fileStem=stem),
+                            separators=(',', ':'), allow_nan=False).replace('<', r'\u003c')
 
 
 def snapshot(report):
-    """Freeze the current page without retaining navigational account IDs or chat content."""
+    """Freeze only the report shown, excluding account IDs and navigational metadata."""
+    if report['mode'] == 'group':
+        stem = safe_name(f"{report['year']}年群聊年报 - {report['display']}")
+        data = {key: report[key] for key in ('year', 'mode', 'total', 'pages', 'partialShards')}
+        return _freeze(stem, data, report['display'])
     data = {key: report[key] for key in _COMMON}
     data.update(retained=report.get('retained', 0), partialShards=report.get('partialShards', 0))
     aliases = {}
@@ -41,12 +51,11 @@ def snapshot(report):
         data.update(friends=report['friends'], groups=report['groups'])
         for field in ('topFriends', 'topGroups', 'monthlyFriends', 'fastFriends'):
             data[field] = [item(row) for row in report[field]]
+        data.update(nightFriend=item(report['nightFriend']), bestFriend=item(report['bestFriend']))
         data['bonds'] = {k: item(row) for k, row in report['bonds'].items()}
     year = report['year']
     stem = safe_name(f'{year}年双人年报 - {display}') if display else f'{year}年个人年报'
-    # Raw-text HTML elements end at </script> even inside a quoted JSON value.
-    return stem, json.dumps(dict(report=data, display=display, fileStem=stem),
-                            separators=(',', ':'), allow_nan=False).replace('<', r'\u003c')
+    return _freeze(stem, data, display)
 
 
 _STYLE = """<style>
@@ -75,6 +84,8 @@ def render(folder, title, data, theme=None):
         raise ValueError('无法读取内置年报模板，请检查软件文件是否完整。') from None
     if not css.strip() or 'function mountReport(' not in script or '</script' in script.lower() or '</style' in css.lower():
         raise ValueError('内置年报模板不完整，请检查软件文件。')
+    theme = archive_theme(theme)
+    skin = ' data-skin' if 'decoration' in theme else ''
     digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode('ascii')
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -83,11 +94,11 @@ def render(folder, title, data, theme=None):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-{digest}'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>{escape(title)} · Moect</title>
-{theme_archive(_STYLE, theme)}
+{theme_archive(_STYLE, theme, annual=True)}
 </head>
 <body>
 <noscript>请在支持 JavaScript 的浏览器中打开年报。</noscript>
-<div id="annual"></div>
+<div id="annual"{skin}></div>
 <template id="view"><style>{css}</style><main></main></template>
 <script type="application/json" id="data">{data}</script>
 <script type="module">{script}</script>

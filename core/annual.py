@@ -1,8 +1,10 @@
 """Explicit, account-scoped reads for the built-in annual report."""
 import base64
+import hashlib
 import io
 import itertools
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -70,10 +72,16 @@ def _bounds(year):
     return dict(start=_start(year), end=math.nextafter(_start(year + 1), -math.inf))
 
 
-def _years(archive, uid, check):
+def _years(archive, uid, check, event_years=None):
     if isinstance(archive, DemoArchive):
-        return {datetime.fromtimestamp(row['create_time'], WECHAT_TIME_ZONE).year
-                for row in archive.messages(uid, cancel=check) if not is_system_message(row)}
+        years = set()
+        for row in archive.messages(uid, cancel=check):
+            year = datetime.fromtimestamp(row['create_time'], WECHAT_TIME_ZONE).year
+            if not is_system_message(row):
+                years.add(year)
+            elif event_years is not None:
+                event_years.add(year)
+        return years
     data = archive.data
     result, ambiguous = set(), set()
     table = data.msg_table_for(uid)
@@ -87,14 +95,19 @@ def _years(archive, uid, check):
         source = data.message_rows(db, physical)
         sql = f"""SELECT DISTINCT CAST(strftime('%Y', CAST(create_time AS INTEGER),
                                                'unixepoch', '+8 hours') AS INTEGER),
-                         (local_type & 4294967295) IN (1, 3, 34, 42, 43, 47, 48, 50, 62, 11000)
+                         CASE WHEN (local_type & 4294967295) IN (10000, 10002) THEN -1
+                              WHEN (local_type & 4294967295) IN (1, 3, 34, 42, 43, 47, 48, 50, 62, 11000)
+                              THEN 1 ELSE 0 END
                   FROM {source}
                   WHERE typeof(create_time) IN ('integer', 'real')
-                    AND create_time >= ? AND create_time < ?
-                    AND (coalesce(local_type, 0) & 4294967295) NOT IN (10000, 10002)"""
+                    AND create_time >= ? AND create_time < ?"""
         with closing(db.execute(sql, (_start(FIRST_YEAR), _start(END_YEAR)))) as cursor:
             for year, ordinary in cursor:
-                (result if ordinary else ambiguous).add(year)
+                if ordinary == -1:
+                    if event_years is not None:
+                        event_years.add(year)
+                else:
+                    (result if ordinary else ambiguous).add(year)
     # An app message can be a system pat or a real media card. For years
     # containing only ambiguous rows, stop at the first countable message.
     for year in ambiguous - result:
@@ -104,15 +117,36 @@ def _years(archive, uid, check):
     return result
 
 
+_VOICE_LENGTH = re.compile(r"""\bvoicelength\s*(?:=\s*["']?|>\s*)(\d{1,7})(?!\d)""", re.I)
+
+
+def _audio_seconds(msg):
+    extra = msg.get('extra') or {}
+    if msg['kind'] == 'voip':
+        return extra.get('call_seconds', 0)
+    raw = str(extra.get('voice_length') or '').strip()
+    if not raw:
+        match = _VOICE_LENGTH.search((msg.get('content') or '')[:16384])
+        raw = match[1] if match else ''
+    if raw.isascii() and raw.isdigit() and len(raw) <= 7:
+        length = int(raw)
+        if 0 < length <= 60000:
+            return length if length <= 60 else round(length / 1000)
+    return 0
+
+
 def _messages(archive, uid, bounds, check):
     with closing(archive.messages(uid, bounds, cancel=check, for_export=True, for_stats=True)) as messages:
         for msg in messages:
             if is_system_message(msg):
                 continue
             # Never expose raw XML, identity maps, media references or database IDs.
-            yield dict(create_time=int(msg['create_time']), kind=msg['kind'],
+            row = dict(create_time=int(msg['create_time']), kind=msg['kind'],
                        is_sender=msg['is_sender'],
                        text=msg['text'] if msg['kind'] in ('text', 'quote') else '')
+            if msg['kind'] in ('voice', 'voip'):
+                row['seconds'] = _audio_seconds(msg)
+            yield row
 
 
 def _streams(archive, sessions, year, check):
@@ -134,7 +168,7 @@ def _selection(payload):
     mode, year = payload.get('mode'), payload.get('year')
     if type(year) is not int or not FIRST_YEAR <= year < END_YEAR:
         raise ValueError('年度报告年份无效。')
-    if mode not in ('personal', 'pair'):
+    if mode not in ('personal', 'pair', 'group'):
         raise ValueError('年度报告类型无效。')
     return mode, year
 
@@ -196,8 +230,14 @@ class AnnualReports:
         if self._active:
             self._active[1].set()
 
-    def _require_enabled(self):
-        if not self.service.config['annual_enabled']:
+    def _require_enabled(self, mode=None):
+        personal = self.service.config['annual_enabled']
+        group = self.service.plugins.group_enabled
+        if mode == 'group' and not group:
+            if self.service.config.get('group_annual_enabled'):
+                self.service.plugins.access.require_group()
+            raise ValueError('请先在插件页启用群聊年报。')
+        if not personal and (not group or mode in ('personal', 'pair')):
             raise ValueError('请先在插件页启用个人与双人年报。')
 
     def _stamp(self, scope):
@@ -216,19 +256,23 @@ class AnnualReports:
                 # Both exports use the same frozen identity, never a client-supplied name or path.
                 if html and set(payload) != {'scope', 'reportId'}:
                     raise ValueError('年报导出参数无效。')
-                for token, origin, (title, snapshot) in self._reports.values():
+                for mode, (token, origin, (title, snapshot)) in self._reports.items():
                     if token == payload.get('reportId') and origin == stamp:
+                        self._require_enabled(mode)
+                        if mode == 'group' and not html:
+                            raise ValueError('群聊年报仅支持 HTML 导出。')
                         break
                 else:
                     raise ValueError('年报已失效，请重新生成后导出。')
 
             if html:
                 from .annual_html import render
-                data = render(svc.assets.parent/'ui-qce'/'annual', title, snapshot, svc.export_theme())
+                data = render(svc.assets.parent/'ui-qce'/'annual', title, snapshot, svc.export_theme('annual'))
             else:
                 data = _poster(payload.get('png'))
 
             with svc.lock:
+                self._require_enabled(mode)
                 if stamp != self._stamp(scope) or svc._closed or getattr(svc, '_updating', False):
                     raise ValueError('年报已关闭或聊天快照已更换，请重新生成年报。')
                 try:
@@ -241,7 +285,8 @@ class AnnualReports:
                     raise ValueError('无法保存年报，请检查导出目录权限和可用空间。') from None
                 # Register the actual numbered filename only after the write has succeeded.
                 try:
-                    svc._new_job('export', path.name, category='annual', format=extension,
+                    svc._new_job('export', path.name, category='annual', format=extension, session_scope=scope,
+                                 receipt='annual', annual_sha256=hashlib.sha256(data).hexdigest(),
                                  status='completed', progress=100, count=1, detail='已保存年报',
                                  folder=str(directory), files=[dict(name=path.name, path=str(path))])
                 except (OSError, ValueError) as exc:
@@ -262,7 +307,7 @@ class AnnualReports:
         request = _request_id(payload) if 'requestId' in payload else None
         cancelled = threading.Event()
         with svc.lock:
-            self._require_enabled()
+            self._require_enabled(payload.get('mode'))
             scope = svc._check_session_scope(payload.get('scope') or '')
             library, epoch = svc.library, svc._library_epoch
             hidden = tuple(svc.config['hidden_sessions'].get(scope, ()))
@@ -288,6 +333,7 @@ class AnnualReports:
             with svc.lock:
                 if svc._closed or getattr(svc, '_updating', False) or epoch != svc._library_epoch:
                     raise ValueError('聊天快照已更换或关闭，请重新打开年度报告。')
+                self._require_enabled(payload.get('mode'))
                 svc._check_session_scope(scope)
                 if hidden != tuple(svc.config['hidden_sessions'].get(scope, ())):
                     raise ValueError('隐藏会话列表已变化，请重新打开年度报告。')
@@ -323,31 +369,60 @@ class AnnualReports:
 
     def options(self, payload):
         with self._read(payload) as (archive, sessions, check):
-            years, friends = set(), []
+            years, friends, groups = set(), [], []
+            personal = self.service.config['annual_enabled']
+            group = self.service.plugins.group_enabled
             for session in sessions:
+                if not personal and not session['is_group']:
+                    continue
                 uid = session['username']
-                available = _years(archive, uid, check)
-                years.update(available)
-                if available and _private(session):
-                    friends.append(dict(username=uid, display=session['display'],
-                                        years=sorted(available, reverse=True)))
-            return dict(years=sorted(years, reverse=True), friends=friends)
+                event_years = set() if group and session['is_group'] else None
+                available = _years(archive, uid, check, event_years)
+                if personal:
+                    years.update(available)
+                if event_years:
+                    available.update(event_years)
+                if not personal:
+                    years.update(available)
+                if available and (_private(session) or (group and session['is_group'])):
+                    target = groups if session['is_group'] else friends
+                    target.append(dict(username=uid, display=session['display'],
+                                       years=sorted(available, reverse=True)))
+            choices = dict(years=sorted(years, reverse=True), friends=friends)
+            if group and self.service.plugins.group_enabled:
+                choices['groups'] = groups
+            return choices
 
     def report(self, payload):
         mode, year = _selection(payload)
         uid = payload.get('session')
-        if mode == 'pair' and (not isinstance(uid, str) or not uid):
-            raise ValueError('请选择一位私聊好友。')
+        group = mode == 'group'
+        if mode != 'personal' and (not isinstance(uid, str) or not uid):
+            raise ValueError('请选择一个群聊。' if group else '请选择一位私聊好友。')
         with self._read(payload) as (archive, sessions, check):
-            if mode == 'pair':
-                sessions = [row for row in sessions if row['username'] == uid and _private(row)]
+            if mode != 'personal':
+                sessions = [row for row in sessions if row['username'] == uid and
+                            (row['is_group'] if group else _private(row))]
                 if not sessions:
-                    raise ValueError('请选择当前账号中未隐藏的私聊好友。')
+                    raise ValueError('请选择当前账号中未隐藏的群聊。' if group else '请选择当前账号中未隐藏的私聊好友。')
             check(True)
-            from .annual_stats import build_report
-            with closing(_streams(archive, sessions, year, check)) as streams:
-                result = build_report(year, streams, mode)
-            if result.get('total'):
+            if group:
+                from .annual_group import build_group
+                result = build_group(archive, sessions[0], year, _bounds(year), check, self.service.assets)
+            else:
+                from .annual_stats import build_report
+                with closing(_streams(archive, sessions, year, check)) as streams:
+                    result = build_report(year, streams, mode)
+            if result.get('total') or result.get('hasEvents'):
+                if not group:
+                    # Local UI only. The offline snapshot and MCP do not receive this map.
+                    from .annual_group import local_portraits
+                    rows = result['topFriends'] + result['topGroups']
+                    if mode == 'personal':
+                        rows.extend(result['monthlyFriends'])
+                        rows.extend(result['bonds'].values())
+                        rows.extend([result['nightFriend'], result['bestFriend']])
+                    result['portraits'] = local_portraits(archive, (r['username'] for r in rows if r), check)
                 from .annual_html import snapshot
                 from secrets import token_urlsafe
                 with self.service.lock:

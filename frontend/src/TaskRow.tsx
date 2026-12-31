@@ -1,7 +1,7 @@
 // Ported from QCE qce-v4-tool/app/page.tsx TASKS and OVERVIEW rows (GPL-3.0).
 import {useEffect,useState} from 'react'
 import * as Popover from '@radix-ui/react-popover'
-import {ChevronDown,CircleHelp,FolderOpen,FileText,Trash2,Square,FileSearch,RefreshCw} from 'lucide-react'
+import {ShieldCheck,Pause,ChevronDown,CircleHelp,FolderOpen,FileText,Trash2,Square,FileSearch,RefreshCw} from 'lucide-react'
 import type {OpenIncremental} from './IncrementalExportDialog'
 import {formatBytes} from './formatBytes'
 import {Button} from '@/components/ui/button'
@@ -170,6 +170,9 @@ export function TaskRow({task:t,compact=false,onAction,onDelete,onIncremental}:{
    {(!compact&&(t.kind!=='export'||t.status==='failed'||active(t.status)||t.session_total>1||t.added>0||t.repaired>0||!!t.partial_shards))&&<div className={'mt-1.5 text-xs '+(t.status==='failed'?'text-red-600':t.session_failed?'text-amber-700 dark:text-amber-400':'text-muted-foreground/50')}>{t.detail}</div>}
   </div>
   <div className="ml-3 flex items-center gap-1.5 flex-shrink-0">
+   {!compact&&t.can_pause&&<Button {...taskAction} aria-label="暂停" title="暂停批量导出，已完成的会话会保留，可在任务页继续导出" onClick={()=>onAction('task_pause',t.id)}><Pause/></Button>}
+   {!compact&&t.can_resume&&<Button size="sm" variant="outline" className="rounded-full" onClick={()=>onAction('task_resume',t.id)}>{t.status==='completed'?'重试失败项':'继续导出'}</Button>}
+   {!compact&&t.status==='completed'&&(t.receipt||!!t.issue_count)&&<Button {...taskAction} className="relative size-8 rounded-full p-0" title={t.issue_count?'归档检查 · 查看附件明细':'归档检查 · 校验导出文件'} aria-label="归档检查" onClick={()=>onAction('task_panel',t.id)}><ShieldCheck/>{!!t.issue_count&&<span className="absolute right-1 top-1 size-1.5 rounded-full bg-amber-500"/>}</Button>}
    {t.status==='completed'&&t.incremental===true&&onIncremental&&
     <Button {...taskAction} aria-label="增量更新" title="增量更新"
      onClick={event=>onIncremental(event,t.id)}><RefreshCw className="w-4 h-4" aria-hidden="true"/></Button>}

@@ -49,6 +49,27 @@ def _catalog(manifest, prefix, stamp):
         raise ValueError('无法读取 iPhone 备份目录，请确认备份已完成且未加密。') from error
 
 
+def finder_stamps(library):
+    base = Path(library['root'])
+    account = library['finder_account']
+    if not isinstance(account, str) or len(account) != 32 or any(c not in '0123456789abcdefABCDEF' for c in account):
+        raise ValueError('iPhone 备份账号无效。')
+    files = _files(base, 'Documents/' + account)
+    paths = [base/'Manifest.db']
+    has_chat_db = False
+    for name in files:
+        path = _file(base, name)
+        if ACCOUNT_DB.fullmatch(name):
+            if not path or not path.stat().st_size:
+                raise ValueError('iPhone 备份缺少消息库。')
+            has_chat_db = True
+        if path:
+            paths.append(path)
+    if not has_chat_db:
+        raise ValueError('iPhone 备份缺少消息库。')
+    return sorted((str(path), sqlite_stamp(path)) for path in paths)
+
+
 def finder_accounts(root):
     info = root/'Manifest.plist'
     if info.is_file() and not info.is_symlink():

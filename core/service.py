@@ -32,10 +32,12 @@ from .paths import app_data_root, atomic_write_bytes
 from .config_file import ConfigFile
 from .export_options import export_preferences,is_system_message
 from .themes import ACCENTS,palette,accent_choices
+from . import plugin_features
 from .archive_packaging import archive_files, public_options, update_options, export_options, package_folder, folder_sizes
 from .diagnostics import ConnectionProblem, environment
 from .streaming import run_export_workers
-from . import incremental, storage
+from . import mcp_actions, incremental, storage, organizer, deliveries
+from .sharing import prepare_sessions, preview_sample, sender_options, sender_matches
 from wx4 import WECHAT_TIME_ZONE
 from wx4.forward import build_forward
 from wx4.reader import Wx4Data
@@ -75,7 +77,7 @@ def check_request_size(action, payload):
             raise ValueError('年报海报格式或大小无效，请重新生成。')
         payload = {key:value for key,value in payload.items() if key != 'png'}
     # Selection lists are checked against the active snapshot by the corresponding service.
-    if action in ('export', 'set_sessions_hidden'):
+    if action in ('export', 'set_sessions_hidden', 'collections'):
         unbounded = ('sessions',)
     elif action == 'export_account' and payload.get('kind') in ('moments','favorites'):
         unbounded = ('ids', 'exclude_ids')
@@ -89,6 +91,8 @@ def check_request_size(action, payload):
 
 BOOLEAN_SETTINGS = {
     'annual_enabled': '年报启用选项无效',
+    'schedule_enabled': '定时导出启用选项无效',
+    'group_annual_enabled': '群聊年报启用选项无效',
     'storage_limit_help_hidden': '缓存说明显示选项无效',
     'image_recovery_skip_help': '图片恢复提示选项无效',
     'moments_timeline_help_hidden': '公共朋友圈说明显示选项无效',
@@ -202,6 +206,8 @@ class Service:
             raise
 
     def _initialize(self, saved):
+        if self._config_file.writer:
+            mcp_actions.reset(self)
         self.lock = threading.RLock()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='archive-jobs')
         self.events = {}
@@ -221,6 +227,8 @@ class Service:
         self.config = {'theme':'light', 'accent':'violet', 'export_dir': str(Path.home()/'Documents'/APP_NAME/'exports'),
                        'library': None, 'tasks': []}
         self.config.update(saved)
+        tracking = self.config.get('contact_tracking')
+        self.config['contact_tracking'] = [k for k in tracking if isinstance(k,str)] if isinstance(tracking,list) else []
         if self.config.get('theme') not in ('light', 'dark'):
             self.config['theme'] = 'light'
         if not isinstance(self.config.get('export_dir'), str) or not self.config['export_dir']:
@@ -287,7 +295,8 @@ class Service:
             if not isinstance(task.get('finished_at', 0), (int,float)):
                 task.pop('finished_at')
             if task['status'] in ('queued','running'):
-                task.update(status='interrupted', detail='上次运行已中断，请重新创建任务。')
+                task.pop('pausing',None)
+                self._update(task, status='interrupted', detail='上次运行已中断，可从已完成的会话继续。' if task.get('_resume') else '上次运行已中断，请重新创建任务。')
         self.library = self.config.get('library')
         if not isinstance(self.config.get('storage_id'), str) or not self.config['storage_id']:
             self.config['storage_id'] = uuid.uuid4().hex
@@ -317,20 +326,27 @@ class Service:
         from .plugins import Plugins
         self.plugins = Plugins(self)
         self.annual = AnnualReports(self)
-        if not self._valid_accent(self.config.get('accent')):
+        from .schedules import Scheduler
+        self.scheduler = Scheduler(self)
+        if not plugin_features.remember_accent(self) and not self._valid_accent(self.config.get('accent')):
             self.config['accent'] = 'violet'
         if self._startup_storage_limit or self._storage_history_pending:
             self._schedule_storage_check(10)
+        self.scheduler.wake()
 
     def _valid_accent(self, accent):
         return any(row[0] == accent for row in ACCENTS + self.plugins.accents())
 
     def appearance(self):
-        return palette(self.config['theme'], self.config['accent'], self.plugins.accents())
+        return palette(self.config['theme'], plugin_features.theme_key(self,'app'), self.plugins.accents())
 
-    def export_theme(self):
+    def export_theme(self, target='archive'):
         with self.lock:
-            result = {'mode':self.config['theme'], 'accent':self.config['accent']}
+            accent = plugin_features.theme_key(self,target)
+            result = {'mode':self.config['theme'], 'accent':accent}
+            decoration = plugin_features.decor(self,accent)
+            if decoration:
+                result['decoration'] = decoration
             for key, _, light, dark in self.plugins.accents():
                 if key == result['accent']:
                     result['colors'] = [light, dark]
@@ -339,6 +355,8 @@ class Service:
     def _save_changes(self, **changes):
         """Caller holds self.lock. Publish related fields together or keep the old state."""
         previous = self.config.copy()
+        if str(changes.get('accent','')).startswith('plugin:plus-') and not str(previous.get('accent','')).startswith('plugin:plus-'):
+            changes['base_accent'] = previous.get('accent','violet')
         self.config.update(changes)
         try:
             self.save()
@@ -354,6 +372,7 @@ class Service:
             keep = {t['id'] for t in finished[-80:]}
             tasks = [t for t in self.config['tasks'] if t['status'] in ('queued', 'running') or t['id'] in keep]
             self._config_file.save(atomic_json, {**self.config, 'tasks': tasks}, self._closed)
+            deliveries.discard(self.root, (t for t in finished if t['id'] not in keep))
             self.config['tasks'] = tasks
             tracked = {t['id'] for t in self.config['tasks']}
             self.events = {key: event for key, event in self.events.items() if key in tracked}
@@ -432,17 +451,21 @@ class Service:
             scope = session_scope(lib)
             hidden = self.config['hidden_sessions']
             return {'version':VERSION, 'theme':self.config['theme'],
-                    'online':self.online.status(), 'plugins':self.plugins.snapshot(),
+                    'online':self.online.status(), 'plugins':self.plugins.snapshot(), 'plus':plugin_features.state(self),
+                    'mcp_action':mcp_actions.pending(self),
                     'session_sort':dict(self.config['session_sort']),
-                    'session_scope':scope, 'hidden_session_count':len(hidden.get(scope, ())),
+                    'close_action':self.config['close_action'],
+                    'session_scope':scope, 'schedule_source':export_selection_key(lib) if self.config['schedule_enabled'] else None,
+                    'hidden_session_count':len(hidden.get(scope, ())),
                     'hide_help_seen':scope in hidden,
                     'last_export_available':any(self._previous_sessions(scope)),
-                    'accent':self.config['accent'],'accents':accent_choices(self.plugins.accents()),'appearance':self.appearance(),
+                    'accent':plugin_features.theme_key(self,'app'),'accents':accent_choices(self.plugins.accents()),'appearance':self.appearance(),
                     'export_dir':self.config['export_dir'],
                     'archive_options':public_options(self.config.get('archive_options')),
                     'storage_dir':str(self.storage_root),'storage_warning':self.storage_warning,'storage_busy':self._maintenance,
                     'storage_limit_gb':self.config['storage_limit_gb'],
                     **{key:self.config[key] for key in BOOLEAN_SETTINGS},
+                    'group_annual_enabled':self.plugins.group_enabled,
                     'library':dict(name=lib.get('profile',{}).get('name') or lib['name'],
                                    partial_shards=len(lib.get('excluded_shards', ())),
                                    profile=lib.get('profile',{}),demo=lib.get('demo', False),finder=bool(lib.get('finder_account')),
@@ -464,6 +487,14 @@ class Service:
             return list(self._previous_sessions(session_scope(self.library)))
 
     def relocate_session_preferences(self, previous):
+        current = self.config.get('library')
+        before, after = export_selection_key(previous), export_selection_key(current)
+        if before and after and before != after:
+            self.scheduler.media.relocate(before, after)
+            self.config['schedules'] = {
+                key: dict(row, source=after, scope=session_scope(current)) if row['source'] == before else row
+                for key, row in self.config['schedules'].items()
+            }
         for field, identify in SESSION_PREFERENCES.items():
             before, after = identify(previous), identify(self.config.get('library'))
             saved = self.config[field]
@@ -483,14 +514,16 @@ class Service:
         tables = {Wx4Data.msg_table_for(uid) for uid in hidden}
         return [uid for uid in requested if Wx4Data.msg_table_for(uid) in tables]
 
-    @staticmethod
-    def public_task(t):
-        result={k:v for k,v in t.items() if k not in ('folder','files','moment_months','session_progress','session_scope','finished_at')}
+    def public_task(self, t):
+        result={k:v for k,v in t.items() if not k.startswith('_') and k not in ('folder','files','moment_months','session_progress','session_scope','finished_at','publishing')}
         if t.get('moment_months') and t['status']=='completed':
             result['has_moment_months'] = True
         if t.get('session_progress'):
             result['has_session_progress'] = True
         result['category']=task_category(t)
+        if t.get('_resume') and t.get('session_scope') == session_scope(self.library):
+            result['can_resume'] = t['status'] in ('interrupted','failed') or bool(t.get('session_failed'))
+            result['can_pause'] = t['status']=='running' and not t.get('publishing') and not t.get('pausing')
         files=t.get('files') or []
         if files:
             result['title']='、'.join(f['name'] for f in files)
@@ -583,6 +616,8 @@ class Service:
             job = dict(id=uuid.uuid4().hex, kind=kind, title=title, status='queued', progress=0,
                        detail='等待处理', count=0, created_at=datetime.now().strftime('%Y-%m-%d %H:%M'),
                        demo=bool(self.library and self.library.get('demo')))
+            if kind == 'export' and (self.library or {}).get('backup_id'):
+                job['_backup_id'] = self.library['backup_id']
             self._update(job, **fields)
             self.config['tasks'].append(job)
             if job['status'] in ('queued', 'running'):
@@ -621,13 +656,14 @@ class Service:
 
     def _update(self, job, **values):
         with self.lock:
-            if 'kind' in job and values.get('status') in ('completed','failed','cancelled'):
+            if 'kind' in job and values.get('status') in ('completed','failed','cancelled','interrupted'):
                 job['finished_at'] = time.time_ns()//1_000_000
             job.update(values)
 
     def _check(self, job):
         event = self.events.get(job['id'])
-        if self._closed or event is None or event.is_set():
+        if (self._closed or event is None or event.is_set()
+                or job.get('_schedule_id') and self.scheduler.stopped(job['_schedule_id'])):
             raise Cancelled()
 
     def _run(self, job, fn):
@@ -639,9 +675,16 @@ class Service:
                 self._check(job)
                 self._update(job, status='running', detail='正在准备…')
             fn()
-            self._update(job, status='completed', progress=100)
+            with self.lock:
+                if job['kind'] == 'connect' and self.scheduler.live:
+                    self.scheduler.last_refresh = (self._library_epoch, time.time())
+                self._update(job, status='completed', progress=100)
+                if job['kind'] in ('connect', 'match_photos', 'refresh_assets'):
+                    self.scheduler.media.refreshed()
         except Cancelled:
-            if job['kind'] == 'storage_migrate' and storage_epoch != self._storage_epoch:
+            if job.get('_resume') and (job.pop('pausing',False) or self._closed):
+                self._update(job, status='interrupted', detail='已暂停，可从已完成的会话继续。')
+            elif job['kind'] == 'storage_migrate' and storage_epoch != self._storage_epoch:
                 self._update(job, status='completed', progress=100, detail='已切换到新位置，旧缓存清理已停止。')
             else:
                 detail = {
@@ -707,6 +750,7 @@ class Service:
         self.library = library
         self._demo_previous = None
         self._invalidate_connections()
+        self.scheduler.media.refreshed()
 
     def logout(self):
         with self.lock:
@@ -914,6 +958,8 @@ class Service:
                 scope = session_scope(lib)
                 if epoch != self._library_epoch or scope != session_scope(self.library):
                     return []
+                if scope in self.config['contact_tracking']:
+                    organizer.observe(self,scope,lib,archive)
                 snapshot = self._session_snapshot = SessionSnapshot(lib.get('root', ''), names, sources, urls)
                 for field, identify in SESSION_PREFERENCES.items():
                     key = identify(lib)
@@ -991,11 +1037,12 @@ class Service:
         limit=max(1,min(int(payload.get('limit',50)),200))
         flt=payload.get('filter') or {}
         options={'query':str(flt.get('query','')).strip(),'kind':'all'}
+        options.update(sender_options(flt))
         if flt.get('startTime'): options['start'] = int(flt['startTime']) / 1000
         if flt.get('endTime'): options['end'] = math.nextafter((int(flt['endTime']) + 1) / 1000, -math.inf)
         with self._read_session(session, payload.get('scope')) as (archive, scope):
             if isinstance(archive,DemoArchive):
-                rows=list(archive.messages(session,options,descending=True));total=len(rows)
+                rows=[m for m in archive.messages(session,options,descending=True) if sender_matches(m,options)];total=len(rows)
                 rows=rows[(page-1)*limit:page*limit]
             else:rows,total=archive.numbered_page(session,options,page,limit)
             result=[]
@@ -1064,6 +1111,7 @@ class Service:
                                lambda message: self._update(job, detail=message),
                                progress=lambda fraction: self._update(job, progress=int(start+(99-start)*fraction)),
                                root_name=folder_name if batch else None, files=files)
+                deliveries.Receipt(self,job).seal(output,check,single=packed)
                 with self.lock:
                     self._check(job)
                     target = unused_folder(output, folder_name, '.zip')
@@ -1076,6 +1124,8 @@ class Service:
                 folder = output
                 sizes['archive_bytes'] = target.stat().st_size
             else:
+                self._update(job,detail='正在记录归档校验信息…')
+                deliveries.Receipt(self,job).seal(staging,check,keep=bool(job.get('_resume')) and batch and job['format']!='sqlite')
                 with self.lock:
                     self._check(job)
                     folder = unused_folder(output, folder_name)
@@ -1131,6 +1181,15 @@ class Service:
                     or direction not in ('before', 'after', 'both')):
                 raise ValueError(incremental.STALE)
             self._incremental = {}
+        return self._start_incremental(plan, direction)
+
+    def _start_incremental(self, plan, direction, *, schedule=None, media_guard=None):
+        with self.lock:
+            if plan['epoch'] != self._library_epoch:
+                raise ValueError(incremental.STALE)
+            if any(t.get('folder') == str(plan['entry'].parent) and t['status'] in ('queued','running')
+                   for t in self.config['tasks']):
+                raise ValueError('这份归档正在更新，请稍后再试。')
             library = dict(self.library or {})
             if incremental.owner(library) != plan['account']:
                 raise ValueError(incremental.STALE)
@@ -1140,15 +1199,28 @@ class Service:
             entry, batch, fmt = plan['entry'], plan['batch'], plan['format']
             added = sum(row[direction] for row in selected)
             repaired = sum(len(row['repairs']) for row in selected)
-            if not added and (direction != 'both' or not repaired):
+            if not added and (not repaired or (direction != 'both' and not schedule)):
                 raise ValueError(incremental.STALE)
             title = f'批量增量更新 · {len(selected)} 个会话' if batch else '增量更新 · ' + selected[0]['manifest']['name']
             children = [dict(name=row['manifest']['name'], session=row['manifest']['session'], status='queued', scanned=0, count=0,
                              total=row[direction], repair_total=len(row['repairs']))
                         for row in selected]
             details = dict(session_progress=children) if batch else dict(session=selected[0]['manifest']['session'])
-            if any(row['manifest']['export_options'].get('voice_transcription') for row in selected):
+            if batch:
+                # The receipt covers the whole archive, even when just one member changed.
+                details['_archive_sessions'] = [row['manifest']['session'] for row in plan['rows']]
+            if media_guard:
+                media_guard()
+                if added or schedule:
+                    raise ValueError(incremental.STALE)
+                details['media_archive'] = True
+                title = '智能媒体归档 · ' + (entry.parent.name if batch else selected[0]['manifest']['name'])
+            elif any(row['manifest']['export_options'].get('voice_transcription') for row in selected):
                 details['plugin'] = self.plugins.require_voice()
+            if schedule:
+                self.scheduler.check(schedule)
+                details['_schedule_id'] = schedule['id']
+                title = '定时增量 · ' + schedule['name']
             job = self._new_job('export', title, format=fmt, session_total=len(selected),
                                 folder=str(entry.parent), session_scope=plan['account'], **details)
 
@@ -1156,10 +1228,17 @@ class Service:
             self._check(job)
             if plan['epoch'] != self._library_epoch:
                 raise ValueError(incremental.STALE)
+            if media_guard:
+                media_guard()
 
         def work():
             check()
             self._update(job, progress=3, detail='正在核对历史消息…')
+            receipt = deliveries.Receipt(self,job)
+            try:
+                inherited = receipt.inherit(self,entry)
+            except (OSError, sqlite3.Error, ValueError):
+                inherited = False
             written = completed_media = 0
             media = identities = None
 
@@ -1199,6 +1278,8 @@ class Service:
                         percent = 8 + 80*(written+completed_media)//(added+repaired)
                         self._update(job, count=written, progress=min(88, percent), detail=detail)
 
+                issues = receipt.collector(session['username'],session['display'])
+                options['_issue'] = issues
                 tracker = incremental.ArchiveUpdate(plan['account'], previous, mode, row['before'], row=row,
                                                  progress=lambda n: progress(None, n, repairing=True))
                 folder = Path(temp)/str(index)
@@ -1207,6 +1288,7 @@ class Service:
                     result = export_session(archive, session, options, folder, self.assets, lambda _: check(), check,
                                             scan_progress=progress, batch=batch, batch_media=media, update=tracker,
                                             transcribe=transcribe)
+                issues.flush()
                 if tracker.source.checkpoint() != row['source'].checkpoint(mode) or result['count'] != row[direction]:
                     raise ValueError(incremental.STALE)
                 row['manifest'] = tracker.manifest
@@ -1241,6 +1323,8 @@ class Service:
                     for task in self.config['tasks']:
                         if task.get('incremental') and task.get('files') and task['files'][0]['path'] == str(entry):
                             task.pop('incremental', None)
+                            task.pop('receipt', None)
+                            task.pop('issue_count', None)
                     changes_text = []
                     if added:changes_text.append(f'已新增 {added:,} 条消息')
                     if repaired:changes_text.append(f'已补齐 {repaired:,} 个附件')
@@ -1248,11 +1332,16 @@ class Service:
                                  count=count, start_time=first, end_time=last, resource_summary=dict(summary),
                                  size_info=sizes, session_exported=len(selected),
                                  detail='，'.join(changes_text)+f'，归档共 {count:,} 条')
+            # The archive is already committed. A missing local receipt cannot roll it back.
+            try:
+                receipt.advance(entry,changes,inherited)
+            except (OSError, sqlite3.Error, ValueError):
+                self._update(job,detail=job['detail']+'，未能保存校验记录。')
 
         self._submit_jobs([(job, work)])
         return {'job':job['id']}
 
-    def export(self, payload):
+    def export(self, payload, *, previous=None, schedule=None):
         with self.lock:
             library = dict(self.library or {})
             scope = self._check_session_scope(payload.get('scope'))
@@ -1268,20 +1357,39 @@ class Service:
         with self.read_archive(library) as archive:
             wanted = set(requested).difference(hidden)
             sessions=[s for s in archive.sessions() if s['username'] in wanted]
+            stamp = deliveries.fingerprint(library,archive) if previous or (not schedule and len(sessions)>1) else None
         if not sessions: raise ValueError('请先选择至少一个会话')
+        if schedule and {s['username'] for s in sessions} != set(requested):
+            raise ValueError('计划中的会话已隐藏或不可用，请编辑计划。')
+        if previous and ({s['username'] for s in sessions}!=set(requested) or
+                         stamp!=previous.resume['stamp']):
+            raise ValueError('会话或快照已变化，请重新选择。')
         options=options_from(payload); options.update(format=fmt,demo=library.get('demo',False),_theme=self.export_theme())
-        packaging, password = export_options(self.config.get('archive_options'), payload)
+        packing_settings = self.config.get('archive_options')
+        packaging, password = export_options(packing_settings, payload)
+        if previous:
+            by_uid = {s['username']:s for s in sessions}
+            sessions = [by_uid[uid] for uid in requested]
+            options['_theme'] = previous.resume['theme']
+        sessions = prepare_sessions(sessions, options)
+        entries = payload.get('entries')
+        if entries is not None:
+            if (not isinstance(entries,dict) or set(entries)!=wanted or any(
+                    not isinstance(v,list) or not v or not all(isinstance(k,str) and k for k in v)
+                    for v in entries.values())):
+                raise ValueError('选择的消息已变化，请重新搜索。')
+            options['selected'] = True
         source_bytes = storage.source_database_bytes(library)
         count = len(sessions)
         batch = count > 1
         partial = len(library.get('excluded_shards', ()))
         if partial:options['_partial'] = True
-        account = incremental.owner(library) if not partial and incremental.eligible(options, packaging) else None
+        account = incremental.owner(library) if not partial and not (options.get('privacy_mode') or options.get('sender_ids')) and incremental.eligible(options, packaging) else None
         title = f'批量导出 · {count:,} 个会话' if batch else sessions[0]['display']
         if batch:
             folder_name = '批量导出_' + datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
         else:
-            folder_name = export_folder_name(title, sessions[0]['username'])
+            folder_name = export_folder_name(title, sessions[0].get('_alias',sessions[0]['username']))
         if partial:
             folder_name += '_部分记录'
         if options['demo']:
@@ -1291,6 +1399,11 @@ class Service:
                 raise ValueError('缓存位置已更改，请重新提交导出。')
             if epoch != self._library_epoch or scope != session_scope(self.library):
                 raise ValueError('账号或聊天快照已变化，请重新选择会话。')
+            if schedule:
+                self.scheduler.check(schedule)
+                if packing_settings != self.config.get('archive_options'):
+                    raise ValueError('压缩设置已更改，请重新执行计划。')
+                title = '定时导出 · ' + schedule['name']
             if not wanted.isdisjoint(self.config['hidden_sessions'].get(scope, ())):
                 raise ValueError('部分会话已隐藏，请重新选择会话。')
             output=Path(self.config['export_dir']).resolve()
@@ -1298,18 +1411,34 @@ class Service:
             children = [dict(name=s['display'], session=s['username'], status='queued', scanned=0, count=0, total=None)
                         for s in sessions] if batch else []
             details = dict(session_progress=children) if batch else dict(session=sessions[0]['username'])
+            # A scheduled run owns its archive link. A detached manual resume would lose it.
+            if schedule:
+                details['_schedule_id'] = schedule['id']
+            elif batch and not packaging.get('encrypt'):
+                details['_resume'] = deliveries.request(payload,stamp,output,options,packaging,[s['username'] for s in sessions])
             if options.get('voice_transcription'):
                 details['plugin'] = self.plugins.require_voice()
             if partial:
                 details['partial_shards'] = partial
                 details['partial_database'] = any(Path(p).name=='session.db' or p in library.get('message_files', ())
                                                   for p in library['excluded_shards'])
-            job = self._new_job('export', title, packaging=packaging, format=fmt, demo=options['demo'],
-                                start_time=options.get('start'), end_time=options.get('end'), session_total=count, session_scope=scope, **details)
+            if previous:
+                if (previous.job.get('_resume') is not previous.resume or str(output)!=previous.resume['output']
+                        or previous.job not in self.config['tasks']):
+                    raise ValueError('任务已继续，或保存位置已更改。')
+                previous.job.pop('_resume')
+            try:
+                job = self._new_job('export', title, packaging=None if schedule else packaging, format=fmt, demo=options['demo'],
+                                    start_time=options.get('start'), end_time=options.get('end'), session_total=count, session_scope=scope, **details)
+            except BaseException:
+                if previous:
+                    previous.job['_resume'] = previous.resume
+                raise
 
         def check():
             self._check(job)
 
+        receipt = deliveries.Receipt(self,job)
         def work():
             staging = output/('.partial_' + job['id'])
             staging.mkdir(parents=True, exist_ok=False)
@@ -1340,6 +1469,10 @@ class Service:
                 session = sessions[index]
                 name = session['display']
                 child = staging/f'{index+1:04d} {safe_name(name)[:36].rstrip(" .")}' if batch else staging
+                if previous and batch and previous.job['status']!='completed':
+                    saved = receipt.take(previous,index,child,check)
+                    if saved is not None:
+                        return index,saved
                 child.mkdir(exist_ok=not batch)
 
                 def update(scanned, written, detail):
@@ -1383,14 +1516,26 @@ class Service:
                                 last_update = now
                                 update(scanned, written, f'已处理 {scanned:,} / {total:,} 条，已导出 {written:,} 条')
 
-                        record = export_session(archive, session, options, child, self.assets, lambda _: check(), check,
+                        local = dict(options)
+                        issues = receipt.collector(session['username'],name)
+                        if not options.get('privacy_mode'):
+                            local['_issue'] = issues
+                        if entries is not None:
+                            local['_entries'] = set(entries[session['username']])
+                        record = export_session(archive, session, local, child, self.assets, lambda _: check(), check,
                                                 status=resource_status, scan_progress=scan_progress, batch=batch,
                                                 batch_media=batch_media, update=incremental.ArchiveUpdate(account) if account else None,
                                                 transcribe=transcribe)
+                        issues.flush()
+                    if job.get('_resume'):
+                        receipt.completed(index,child,record,check)
                     return index, record
                 except (ValueError, sqlite3.Error):
                     if not batch:
                         raise
+                    if receipt.path.is_file():
+                        with receipt.db() as db:
+                            db.execute('DELETE FROM issues WHERE account_chat=?',(session['username'],))
                     if child.resolve().parent == staging:
                         shutil.rmtree(child)
                     return index, None
@@ -1443,6 +1588,8 @@ class Service:
                                     children[index].update(status=child_status, scanned=totals[index], count=record['count'])
                             show_progress('正在整理会话…')
                 check()
+                self._update(job,publishing=True)
+                check()
                 if not finished:
                     raise ValueError('所选会话均未能导出，请重新连接并检查聊天快照。')
                 exported_indices = sorted(index for index, record in finished.items()
@@ -1489,17 +1636,28 @@ class Service:
                 if failures:
                     detail += f'，{len(failures):,} 个会话未导出，详见' + ('会话进度' if fmt=='sqlite' else '会话目录')
                 with self.lock:
-                    if selection_key:
+                    if selection_key and not schedule:
                         self.config['last_export_selections'][selection_key] = list(dict.fromkeys(
                             sessions[index]['username'] for index in exported_indices))
+                    if not failures:
+                        job.pop('_resume',None)
+                    if schedule:
+                        # Persist the next run and archive link together with the published task.
+                        self.scheduler.published(schedule, detail, summary['path'] if account and not failures else None,
+                                                 failed=bool(failures))
                     self._update(job, folder=str(folder), files=[summary], count=finished_messages,
                                  session_failed=len(failures), session_exported=len(records), incremental=bool(account),
                                  start_time=summary.get('start_time'), end_time=summary.get('end_time'),
                                  resource_summary=summary.get('resource_summary', {}), size_info=sizes,
                                  compressed=bool(packaging.get('zip')), encrypted=bool(packaging.get('encrypt')), detail=detail)
             finally:
+                if previous:
+                    previous.retire_stage()
                 if staging.exists() and staging.resolve().parent == output:
-                    shutil.rmtree(staging, ignore_errors=True)
+                    if job.get('_resume') and not job.get('publishing') and (self._closed or job.get('pausing') or not self.events[job['id']].is_set()):
+                        receipt.keep_completed(staging)
+                    else:
+                        shutil.rmtree(staging, ignore_errors=True)
 
         self._submit_jobs([(job, work)])
         return {'job': job['id']}
@@ -1800,6 +1958,8 @@ class Service:
                     percent=5+83*count//total if total else 5
                     self._update(job,count=count,progress=max(job['progress'],min(88,percent)),
                                  detail='正在导出%s · %s%s'%(label,count,('/'+str(total)) if total else ''))
+                issues = deliveries.Receipt(self,job).collector(name=label)
+                options['_issue'] = issues.add
                 args = (archive, library, options, staging, self.assets, progress, check, lambda msg: self._update(job, detail=msg))
                 if kind == 'favorites':
                     with self.plugins.transcription(job, check) as transcribe:
@@ -1807,6 +1967,7 @@ class Service:
                 else:
                     result = (export_stickers if kind == 'stickers' else export_moments)(*args)
                 check()
+                issues.flush()
                 self._update(job,progress=92,detail='正在整理导出文件…')
                 folder,sizes=self._finish_export_files(job,result,staging,output,folder_name,packaging,password,source_bytes)
                 if kind == 'moments':
@@ -1826,7 +1987,7 @@ class Service:
         with self.lock:
             if not any(task['id']==job_id for task in self.config['tasks']):
                 raise ValueError('任务不存在')
-            return self.delete_tasks({'ids':[job_id]})['state']
+        return self.delete_tasks({'ids':[job_id]})['state']
 
     def delete_tasks(self,payload):
         """Remove history only. Active jobs and every exported file stay intact."""
@@ -1843,6 +2004,7 @@ class Service:
             removed={t['id'] for t in candidates if t['status'] not in ('queued','running')}
             if removed:
                 self._save_changes(tasks=[t for t in self.config['tasks'] if t['id'] not in removed])
+        deliveries.discard(self.root,(t for t in candidates if t['id'] in removed))
         return {'deleted':len(removed),'state':self.state()}
 
     def task_file(self,job_id):
@@ -1856,17 +2018,18 @@ class Service:
 
     def task_folder(self, job_id):
         with self.lock:
-            for t in self.config['tasks']:
-                if t['id']==job_id and t.get('folder') and t['status']=='completed':
-                    p=Path(t['folder']).resolve()
-                    if p.is_dir(): return p
-        raise ValueError('导出目录不存在或任务尚未完成')
+            job = next((t for t in self.config['tasks'] if t['id']==job_id), {})
+            return deliveries.completed_folder(job)
 
     def settings(self, payload):
         changes = {key:payload[key] for key in BOOLEAN_SETTINGS if key in payload}
         for key, value in changes.items():
             if type(value) is not bool:
                 raise ValueError(BOOLEAN_SETTINGS[key])
+        if 'close_action' in payload:
+            if payload['close_action'] not in ('ask','background','exit'):
+                raise ValueError('关闭方式无效')
+            changes['close_action'] = payload['close_action']
         if 'session_sort' in payload:
             changes['session_sort'] = session_sort(payload['session_sort'])
         if 'storage_limit_gb' in payload:
@@ -1881,9 +2044,13 @@ class Service:
                 raise ValueError('主题色不受支持')
             changes['accent'] = accent
         with self.lock:
+            if changes.get('group_annual_enabled'):
+                self.plugins.access.require_group()
             if any(self.config[key] != value for key, value in changes.items()):
                 self._save_changes(**changes)
-                if changes.get('annual_enabled') is False:
+                if 'schedule_enabled' in changes:
+                    self.scheduler.wake()
+                if changes.get('annual_enabled') is False or changes.get('group_annual_enabled') is False:
                     self.annual.disable()
         return self.state()
 
@@ -1971,7 +2138,7 @@ class Service:
                     if self._storage_history_pending or self._startup_limit_is_current():
                         self._schedule_storage_check(10)
         with self.cache_access():
-            return storage.storage_info(self)
+            return dict(storage.storage_info(self),plugin_download_bytes=self.plugins.download_cache())
 
     def set_export_directory(self, directory):
         path = Path(directory).resolve()
@@ -2045,8 +2212,30 @@ class Service:
             return {'seen':self.config['tutorials_seen'][kind] == TUTORIAL_REVISION}
 
     def call(self, action, payload):
+        if action == 'close_status' or action.startswith('schedule_'):
+            return self.scheduler.call(action, payload)
+        if action.startswith('plus_media_'):
+            return self.scheduler.media.call(action, payload)
+        if action.startswith('plus_'):
+            return plugin_features.call(self,action,payload)
+        if action == 'mcp_resolve':
+            return mcp_actions.resolve(self, payload)
+        if action.startswith('discovery_'):
+            from . import discovery
+            return discovery.call(self,action,payload)
+        if action in ('task_verify','task_issues','task_resume','task_pause'):
+            return deliveries.call(self,action,payload)
+        if action=='collections':
+            return organizer.collections(self,payload)
+        if action=='contact_changes':
+            return organizer.contact_changes(self,payload)
+        if action=='share_preview':
+            return preview_sample(self,payload)
         if action == 'online_check' and payload.get('startup') is True:
             self.plugins.start()
+            self.plugins.start_plus()
+        if action == 'plugin_refresh':
+            return self.plugins.check_all()
         if action in ('plugin_install', 'plugin_cancel', 'plugin_toggle', 'plugin_uninstall', 'plugin_check', 'plugin_update'):
             return self.plugins.perform(action, payload)
         handlers={'state':self.state, 'demo':self.demo, 'return_from_demo':self.return_from_demo,'detect':self.detect,
@@ -2099,6 +2288,7 @@ class Service:
             if self._closed:
                 return
             self._closed=True
+            self.scheduler.signal.set()
             try:
                 if self._storage_timer is not None:
                     self._storage_timer.cancel()

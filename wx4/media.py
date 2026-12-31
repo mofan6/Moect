@@ -375,7 +375,8 @@ class MediaStats:
 
 
 def export_voice(data, msgs, out_dir: str, progress=None) -> int:
-    """导出语音为 .silk（SILK 格式，可用 silk-v3-decoder 转 mp3）。"""
+    """保留原始语音封装，按文件头区分 SILK 与 Opus。"""
+    from .voice import voice_extension
     progress = progress or (lambda m: None)
     n = 0
     os.makedirs(out_dir, exist_ok=True)
@@ -386,7 +387,7 @@ def export_voice(data, msgs, out_dir: str, progress=None) -> int:
         if not blob:
             continue
         stamp = m["time_str"].replace(":", "").replace("-", "").replace(" ", "_")
-        path = os.path.join(out_dir, "voice_%s_%s.silk" % (stamp, m["server_id"]))
+        path = os.path.join(out_dir, "voice_%s_%s%s" % (stamp, m["server_id"], voice_extension(blob)))
         with open(path, "wb") as f:
             f.write(blob)
         m["extra"]["voice_file"] = path

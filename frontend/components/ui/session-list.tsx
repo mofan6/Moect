@@ -94,6 +94,24 @@ function renderMetaParts(item: SessionItem, group: Group | null, friend: Friend 
   ))
 }
 
+export function SessionTypeFilter({filter}: {filter: ReturnType<typeof useSessionFilter>}) {
+  const {type, setType, groupCount, friendCount, officialCount, otherCount} = filter
+  return (
+    <PillDropdown
+      frosted
+      value={type}
+      onChange={(v) => setType(v as SessionType)}
+      options={[
+        { value: "all", label: `全部 (${groupCount + friendCount + officialCount + otherCount})` },
+        { value: "group", label: `群组 (${groupCount})` },
+        { value: "friend", label: `好友 (${friendCount})` },
+        { value: "official", label: `公众号 / 服务号 (${officialCount})` },
+        { value: "other", label: `其他会话 (${otherCount})` },
+      ]}
+    />
+  )
+}
+
 export interface SessionListProps {
   sortPreference?: {field:SortField;order:SortOrder}
   onSortPreferenceChange?: (value:{field:SortField;order:SortOrder})=>void
@@ -122,6 +140,8 @@ export interface SessionListProps {
   canRestoreLastExport?: boolean
   onRestoreLastExport?: () => Promise<boolean>
   onCancelRestore?: () => void
+  tools?: React.ReactNode
+  onCollect?: (event: React.MouseEvent<HTMLButtonElement>) => void
   onPreviewChat?: (id: string, event: React.SyntheticEvent<HTMLElement>) => void
   onExportChat?: (id: string, event: React.MouseEvent<HTMLElement>) => void
 }
@@ -149,9 +169,16 @@ function SessionListComponent({
   canRestoreLastExport,
   onRestoreLastExport,
   onCancelRestore,
+  tools, onCollect,
   onPreviewChat,
   onExportChat,
 }: SessionListProps) {
+  const filter = useSessionFilter(groups, friends, {
+    sortPreference,
+    onSortPreferenceChange,
+    recentActivityMap,
+    taskStatsMap,
+  })
   const {
     search,
     type,
@@ -172,16 +199,7 @@ function SessionListComponent({
     totalPages,
     hasNextPage,
     hasPrevPage,
-    groupCount,
-    friendCount,
-    officialCount,
-    otherCount,
-  } = useSessionFilter(groups, friends, {
-    sortPreference,
-    onSortPreferenceChange,
-    recentActivityMap,
-    taskStatsMap,
-  })
+  } = filter
 
   const searchInputRef = useRef<HTMLInputElement>(null)
   // Issue #344: 记住上一次点击的 row key，用于 shift+click 区间多选。
@@ -312,6 +330,7 @@ function SessionListComponent({
     return (
       <div
         key={`${item.type}_${item.id}`}
+        data-session-row={batchMode&&isSelected?'selected':'idle'}
         className={[
           "group flex items-center px-3 py-3 transition-colors text-sm",
           batchMode
@@ -413,19 +432,9 @@ function SessionListComponent({
 
         {/* Filter Controls */}
         <div className="flex items-center gap-2">
+          {tools}
           {/* Type Filter */}
-          <PillDropdown
-            frosted
-            value={type}
-            onChange={(v) => setType(v as SessionType)}
-            options={[
-              { value: "all", label: `全部 (${groupCount + friendCount + officialCount + otherCount})` },
-              { value: "group", label: `群组 (${groupCount})` },
-              { value: "friend", label: `好友 (${friendCount})` },
-              { value: "official", label: `公众号 / 服务号 (${officialCount})` },
-              { value: "other", label: `其他会话 (${otherCount})` },
-            ]}
-          />
+          <SessionTypeFilter filter={filter} />
 
           {/* Sort Field */}
           <PillDropdown
@@ -518,6 +527,7 @@ function SessionListComponent({
               {selectedItems.size > 0 && (
                 <>
                   <button onClick={onClearSelection} className={selectionAction}>清空</button>
+                  <button onClick={onCollect} className={selectionAction}>分组</button>
                   <button onClick={onHideSelected} disabled={!onHideSelected} className={selectionAction}>隐藏</button>
                 </>
               )}

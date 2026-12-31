@@ -1,4 +1,6 @@
 """Validated export preferences shared by the bridge and media pipeline."""
+from .sharing import sender_options
+
 RESOURCE_TYPES=('image','video','audio','file')
 
 
@@ -7,7 +9,8 @@ def export_preferences(payload):
         value=payload.get(snake,payload.get(camel,default))
         if not isinstance(value,bool):raise ValueError('导出开关必须为布尔值：'+camel)
         return value
-    quick=boolean('quick_export','quickExport',False)
+    privacy=boolean('privacy_mode','privacyMode',False)
+    quick=boolean('quick_export','quickExport',False) or privacy
     types=payload.get('skip_resource_types',payload.get('skipDownloadResourceTypes',[]))
     if not isinstance(types,(list,tuple)) or any(not isinstance(t,str) or t not in RESOURCE_TYPES for t in types):
         raise ValueError('跳过的资源类型只支持 image、video、audio、file')
@@ -19,6 +22,9 @@ def export_preferences(payload):
             'allow_remote_media':boolean('allow_remote_media','allowRemoteMedia',False) and not quick,
             'quick_export':quick,
             'skip_resource_types':[t for t in RESOURCE_TYPES if quick or t in types]}
+    preferences.update(sender_options(payload))
+    if privacy:
+        preferences['privacy_mode']=True
     # Off must serialize exactly like archives created before plugins.
     if voice!='off' and 'audio' not in preferences['skip_resource_types']:
         preferences['voice_transcription']=voice

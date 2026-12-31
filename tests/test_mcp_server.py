@@ -62,9 +62,12 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
             tools=(await client.list_tools()).tools
             self.assertEqual({tool.name for tool in tools},
                              {'list_conversations','read_messages','history_status','search_history','analyze_history',
-                              'refresh_history','sync_index','index_status'})
+                              'refresh_history','sync_index','index_status','annual_report','discover_messages',
+                              'list_local_models','list_group_members','list_collections','contact_changes',
+                              'preview_redaction','list_exports','inspect_export','request_export',
+                              'request_collection_change','request_task_action'})
             self.assertEqual({tool.name for tool in tools if not tool.annotations.readOnlyHint},
-                             {'refresh_history','sync_index'})
+                             {'refresh_history','sync_index','request_export','request_collection_change','request_task_action'})
             self.assertFalse(any(tool.annotations.openWorldHint or tool.annotations.destructiveHint for tool in tools))
 
             listing=await client.call_tool('list_conversations',{'query':'测试群'})
@@ -81,7 +84,7 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
                 rows=page.structuredContent['messages']
                 self.assertEqual(sorted(row['time'] for row in rows),[row['time'] for row in rows])
                 self.assertEqual(page.structuredContent['revision'],revision)
-                self.assertEqual(set(rows[0]),{'message_id','time','sender','kind','text','text_truncated','direction'})
+                self.assertEqual(set(rows[0]),{'message_id','entry_id','time','sender','kind','text','text_truncated','direction'})
                 for row in rows:
                     self.assertEqual(row['direction'],'outgoing' if int(row['message_id'])%3==1 else 'incoming')
                 seen.extend(row['message_id'] for row in rows)

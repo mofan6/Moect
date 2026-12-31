@@ -1,6 +1,7 @@
 import type {MouseEvent} from 'react'
 import {Check,FolderOpen,Palette,HelpCircle,Link2} from 'lucide-react'
 import {Button} from '@/components/ui/button'
+import {CloseSettings} from './CloseDialog'
 import {StoragePage} from './StoragePage'
 import {ThemeToggleIcon} from './ThemeToggleIcon'
 import {isMac,sourceLabel} from './native'
@@ -41,6 +42,7 @@ export function SettingsPage({state,changingAppearance,onTheme,onAccent,onAction
           <span className="accent-swatch" style={{backgroundColor:item.color}}>{state.accent===item.id&&<Check className="w-3.5 h-3.5"/>}</span><span className="truncate" title={item.name}>{item.name}</span>
         </button>)}</div>
       </section>
+      <CloseSettings value={state.close_action} refresh={onStorageChanged}/>
       <StoragePage state={state} onChanged={onStorageChanged} onError={onError}/>
       <section className="settings-card settings-help">
         <header className="settings-card-heading"><h3><HelpCircle/>使用帮助</h3></header>

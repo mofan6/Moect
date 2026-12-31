@@ -1,11 +1,12 @@
-"""Signed community directory. Theme v1 contains colors and plain text only."""
+"""Signed community directory. Legacy themes and separately listed host recipes share one revision."""
 import base64
 import json
 import re
 from urllib.parse import quote
 
 from .online_protocol import digest, signed_payload
-from .plugin_spec import MAX_LICENSE, MAX_THEME, validate_theme
+from .plugin_spec import MAX_LICENSE, MAX_THEME, validate_theme, validate_id, _unique
+from . import plugin_contract as contract
 
 CATALOG_PATH = 'plugins/catalog-v1.json'
 MAX_CATALOG = 1024 * 1024
@@ -59,11 +60,35 @@ def release_urls(catalog):
 def receipt_data(entry):
     clean = dict(entry, withdrawn=False)
     clean.pop('signature', None)
-    return {'schema': 'moect-theme-v1', 'entry': clean}
+    schema='moect-theme-v1' if entry['theme']['type']=='theme' else 'moect-recipe-v1'
+    return {'schema': schema, 'entry': clean}
 
 
 def _json(data):
     return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()
+
+
+# The existing reviewer and signed v1 receipts call the descriptor "theme".
+# Non-theme recipes travel in a sibling extensions table, invisible to older apps.
+PUBLIC_RECIPES = frozenset({'assistant','knowledge'})
+MAX_RECIPE = 32 * 1024
+
+
+def public_manifest(raw, *, future=False):
+    if len(raw)>MAX_THEME:
+        raise ValueError(INVALID)
+    item=json.loads(raw,object_pairs_hook=_unique)
+    if not isinstance(item,dict):
+        raise ValueError(INVALID)
+    if item.get('type')=='theme':
+        return validate_theme(raw)
+    validate_id(item.get('id'))
+    if item.get('type') not in PUBLIC_RECIPES and not future:
+        raise ValueError('此功能类型尚未开放，请先完成主程序接口评审。')
+    info=contract.describe(item)
+    if item.keys()-info.keys():
+        raise ValueError(INVALID)
+    return item
 
 
 def theme_spec(key, entry):
@@ -71,13 +96,17 @@ def theme_spec(key, entry):
             'theme', 'repo', 'commit', 'size', 'sha256', 'files', 'withdrawn', 'signature'}:
         raise ValueError(INVALID)
     validate_repo(entry['repo'], entry['commit'])
-    theme = validate_theme(_json(entry['theme']))
+    theme = public_manifest(_json(entry['theme']),future=True)
     if (theme['id'] != key or type(entry['withdrawn']) is not bool
             or type(entry['size']) is not int or not 0 < entry['size'] <= MAX_ZIP
             or not isinstance(entry['signature'], str) or len(entry['signature']) != 88):
         raise ValueError(INVALID)
     files = entry['files']
+    if theme['type']!='theme' and theme['type'] not in PUBLIC_RECIPES:
+        return contract.display_only(contract.describe(theme),False)
     limits = {'plugin.json': MAX_THEME, 'LICENSE': MAX_LICENSE}
+    if theme['type'] in PUBLIC_RECIPES:
+        limits['content.json']=MAX_RECIPE
     if not isinstance(files, dict) or files.keys() != limits.keys():
         raise ValueError(INVALID)
     for name, value in files.items():
@@ -110,6 +139,23 @@ def parse_catalog(raw, public_key):
             or type(data.get('revision')) is not int or not 0 < data['revision'] < 10**16
             or not isinstance(data.get('plugins'), dict) or len(data['plugins']) > 512):
         raise ValueError(INVALID)
-    for key, entry in data['plugins'].items():
-        theme_spec(key, entry)
+    extensions=data.get('extensions',{})
+    if (not isinstance(extensions,dict) or len(data['plugins'])+len(extensions)>512
+            or extensions.keys() & data['plugins'].keys()):
+        raise ValueError(INVALID)
+    entries={**data['plugins'],**extensions}
+    for key,entry in entries.items():
+        spec=theme_spec(key,entry)
+        if key not in extensions and spec['type']!='theme':
+            raise ValueError(INVALID)
+    return dict({k:v for k,v in data.items() if k!='extensions'}, plugins=entries)
+
+
+def encode_catalog(entries, revision):
+    # V1 clients reject any unfamiliar field inside their theme entries.
+    data=dict(schema='moect-catalog-v1', revision=revision, plugins={})
+    for key,entry in entries.items():
+        item=entry['theme']
+        table='plugins' if item['type']=='theme' and 'platforms' not in item.get('compatibility',{}) else 'extensions'
+        data.setdefault(table,{})[key]=entry
     return data

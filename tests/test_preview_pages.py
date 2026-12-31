@@ -1,5 +1,6 @@
 """Direct page jumps in synthetic conversations and the shared page picker."""
 import sqlite3
+import time
 import tempfile
 import unittest
 from contextlib import closing
@@ -86,6 +87,15 @@ class PreviewPageUiTests(unittest.TestCase):
         cls.browser = runtime.chromium.launch(channel='msedge' if sys.platform == 'win32' else None)
         cls.addClassCleanup(cls.browser.close)
 
+    def wait_for_state(self, predicate):
+        # Playwright's wait_for_function uses eval in the renderer, which this
+        # build forbids. Poll only our synthetic bridge without relaxing the CSP.
+        deadline = time.monotonic()+8
+        while not self.page.evaluate(predicate):
+            if time.monotonic() >= deadline:
+                self.fail(f"Bridge condition timed out: {predicate}, page errors: {self.errors}")
+            self.page.evaluate('() => new Promise(requestAnimationFrame)')
+
     def setUp(self):
         from urllib.parse import urlsplit
         ui = Path(__file__).resolve().parents[1]/'ui-qce'
@@ -117,7 +127,7 @@ class PreviewPageUiTests(unittest.TestCase):
           }}};
         """)
         self.page.goto('https://moect.test/index.html')
-        self.page.wait_for_function('window.__ready && window.__wce.sessions.length === 1')
+        self.wait_for_state('window.__ready && window.__wce.sessions.length === 1')
         self.page.evaluate("""() => {
           const invoke = window.pywebview.api.invoke;
           window.__total = 300;
@@ -150,10 +160,10 @@ class PreviewPageUiTests(unittest.TestCase):
         dialog.get_by_role('button', name='上个月', exact=True).click()
         dialog.get_by_role('button', name='回到今天', exact=True).click()
         dialog.get_by_role('button', name='应用并确定', exact=True).click()
-        self.page.wait_for_function('()=>window.__pages.length===2')
+        self.wait_for_state('()=>window.__pages.length===2')
         self.preview.get_by_role('button', name='导出', exact=True).click()
         self.page.get_by_role('button', name='开始批量导出', exact=True).click()
-        self.page.wait_for_function('()=>window.__payloads.length===1')
+        self.wait_for_state('()=>window.__payloads.length===1')
         payload = self.page.evaluate('window.__payloads[0]')
         self.assertEqual((payload['start'],payload['end']), ('2027-01-01T00:00','2027-01-01T23:59'))
         self.assertEqual(self.errors, [])
@@ -198,7 +208,7 @@ class PreviewPageUiTests(unittest.TestCase):
         self.popup.get_by_role('button', name='第 3 页', exact=True).click()
         expect(self.preview.get_by_text('保留 · 3', exact=True)).to_be_visible()
         self.preview.get_by_role('button', name='刷新', exact=True).click()
-        self.page.wait_for_function('() => window.__pages.length >= 4')
+        self.wait_for_state('() => window.__pages.length >= 4')
         expect(self.trigger).to_have_text('3 / 3')
         self.trigger.click()
         self.entry.fill('2')
@@ -210,7 +220,7 @@ class PreviewPageUiTests(unittest.TestCase):
             return response;
           };
         }""")
-        self.page.wait_for_function('() => window.__pages.length >= 5')
+        self.wait_for_state('() => window.__pages.length >= 5')
         expect(self.popup).to_be_hidden()
         expect(self.trigger).to_have_text('3 / 3')
         self.assertEqual(self.page.evaluate('window.__pages.slice(-2)'), [[3,'保留'], [3,'保留']])
@@ -230,7 +240,7 @@ class PreviewPageUiTests(unittest.TestCase):
             return response;
           };
         }""")
-        self.page.wait_for_function("() => window.__wce.state.session_scope === 'test'")
+        self.wait_for_state("() => window.__wce.state.session_scope === 'test'")
         self.page.locator('#nav-settings').click()
         self.page.get_by_role('button', name='隐藏列表', exact=True).click()
         hidden = self.page.get_by_role('dialog', name='隐藏列表', exact=True)
@@ -255,7 +265,7 @@ class PreviewPageUiTests(unittest.TestCase):
     def test_filtered_jump_preserves_query_and_ignores_stale_response(self):
         self.trigger.click()
         self.popup.get_by_role('button', name='第 7 页', exact=True).click()
-        self.page.wait_for_function("typeof window.__release === 'function'")
+        self.wait_for_state("typeof window.__release === 'function'")
         search = self.preview.get_by_placeholder('搜索消息内容...', exact=True)
         search.fill('新筛选')
         search.press('Enter')
@@ -270,7 +280,7 @@ class PreviewPageUiTests(unittest.TestCase):
         dialog = self.page.get_by_role('dialog',name='批量导出聊天记录',exact=True)
         expect(dialog.get_by_role('textbox',name='关键词过滤')).to_have_value('新筛选')
         dialog.get_by_role('button',name='开始批量导出',exact=True).click()
-        self.page.wait_for_function('()=>window.__payloads.length===1')
+        self.wait_for_state('()=>window.__payloads.length===1')
         payload = self.page.evaluate('window.__payloads[0]')
         self.assertEqual((payload['query'],payload['timeRange']),('新筛选','all'))
         self.assertEqual(self.errors, [])
