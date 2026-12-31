@@ -355,7 +355,7 @@ class _SenderNames(dict):
         return frozenset(self.values())
 
 
-def backup_uri(path):
+def backup_uri(path, change_counters=None):
     """Avoid SQLite creating sidecars on a static backup. Keep pending journals visible."""
     path = Path(path).resolve()
     uri = path.as_uri() + '?mode=ro'
@@ -363,7 +363,12 @@ def backup_uri(path):
     # Normal databases retain SQLite's usual locking and change detection.
     try:
         with path.open('rb') as stream:
-            if stream.read(20)[18:20] != b'\x02\x02':
+            header = stream.read(28)
+            if change_counters is not None:
+                # Reuse this read before SQLite takes locks. POSIX timestamps can
+                # stay identical across two commits on a coarse filesystem.
+                change_counters[str(path)] = header[24:28]
+            if header[18:20] != b'\x02\x02':
                 return uri
     except OSError:
         return uri
@@ -547,6 +552,7 @@ class Wx4Data:
         # 显式指定；否则按 <decrypted_dir>/.. 猜。
         self._account_dir = account_dir
         self._conns: dict[str, sqlite3.Connection | None] = {}
+        self.change_counters = {} if shard_errors is not None else None
         self._db_locations: dict[str, str] = {}
         self._tables: dict[int, set] = {}
         # Cache projections only for this open snapshot. Workers never share connections.
@@ -651,7 +657,7 @@ class Wx4Data:
         con = None
         if os.path.exists(path):
             try:
-                con = sqlite3.connect(backup_uri(path), uri=True)
+                con = sqlite3.connect(backup_uri(path, self.change_counters), uri=True)
                 con.text_factory = sqlite_text
                 con.row_factory = sqlite3.Row
                 self._tables[id(con)] = {

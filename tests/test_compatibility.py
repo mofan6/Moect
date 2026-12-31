@@ -261,7 +261,16 @@ class SnapshotCompatibilityTests(unittest.TestCase):
             self.assertEqual([r['username'] for r in archive.sessions()], [SESSION])
             self.assertEqual(len(list(archive.messages(SESSION))), 12)
 
+    def test_partial_open_rejects_edit_on_coarse_filesystem(self):
+        from unittest.mock import patch
+        from core import storage
+        with patch.object(storage, 'sqlite_stamp', storage.file_stamp):
+            self._check_same_size_edit()
+
     def test_partial_open_rejects_same_size_edits_with_restored_mtime(self):
+        self._check_same_size_edit()
+
+    def _check_same_size_edit(self):
         self.session.unlink()
         confirm = self.offer()
         info = self.shard.stat()

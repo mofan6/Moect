@@ -751,7 +751,7 @@ class Service:
                 if problems:
                     lib['excluded_shards'] = sorted(problems)
                     detail = f'{shard_problem(problems)}。共 {len(problems)} 个数据库异常，可打开 {len(sessions)} 个会话，记录可能不完整。'
-                    stamp = storage.snapshot_stamp(root, partial=True)
+                    stamp = storage.snapshot_stamp(root, partial=True), sorted(archive.data.change_counters.items())
             with self.lock:
                 if self._closed or epoch != self._library_epoch:
                     raise ValueError('数据来源已切换，请重新选择备份。')
