@@ -46,6 +46,19 @@ def _columns(connection, table):
         return {row[1].lower() for row in schema}
 
 
+class UnsupportedMessageLayout(ValueError):
+    """Only expose fixed diagnostic categories, never a user's table or column names."""
+
+    def __init__(self, missing):
+        super().__init__('消息表结构不受支持，请保留原始数据并更新适配层。')
+        if 'local_id' in missing:
+            self.reason = 'missing_local_id'
+        elif 'create_time' in missing:
+            self.reason = 'missing_create_time'
+        else:
+            self.reason = 'missing_content'
+
+
 def _rows(connection, table, fields, required):
     """SQLite flattens the projection. Select only known identifiers, never guess a row ID."""
     columns = _columns(connection, table)
@@ -61,6 +74,8 @@ def _rows(connection, table, fields, required):
             missing.add(name)
         items.append(f'"{match}" AS "{name}"' if match else f'NULL AS "{name}"')
     if missing.intersection(required) or {'message_content','compress_content'} <= missing:
+        if fields is _FIELDS:
+            raise UnsupportedMessageLayout(missing)
         raise ValueError('消息表结构不受支持，请保留原始数据并更新适配层。')
     return '(SELECT ' + ','.join(items) + f' FROM "{table}")'
 

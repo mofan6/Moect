@@ -22,7 +22,7 @@ from core import mcp_cache as cache, mcp_history as history, mcp_index
 from core import mcp_features, mcp_actions
 from core.mcp_features import Archive
 from core.paths import app_data_root
-from core.storage import snapshot_stamp
+from core.storage import check_snapshot_location, snapshot_stamp
 from wx4 import WECHAT_TIME_ZONE
 from wx4.reader import message_db_name
 
@@ -105,6 +105,10 @@ def snapshot(config: Path, *, settings=None) -> dict:
     root = library.get('root') if isinstance(library, dict) else None
     if not isinstance(root, str) or not Path(root).is_absolute() or not Path(root).is_dir():
         raise ToolError('本地聊天快照不可用。请先在 Moect 打开本地备份。')
+    try:
+        check_snapshot_location(config.parent, saved, root)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ToolError('无法确认聊天快照的缓存位置。请在 Moect 设置中重新检查缓存目录。') from error
     if settings is not None:
         settings.update(saved)
     wxid = library.get('wxid')
@@ -117,6 +121,10 @@ def snapshot(config: Path, *, settings=None) -> dict:
     expected = library.get('message_files')
     if result['complete'] and isinstance(expected, list) and all(isinstance(s,str) for s in expected):
         result['message_files'] = expected
+        listed = library.get('listed_shards')
+        if (result['source'] == 'desktop' and isinstance(listed, list) and listed
+                and all(isinstance(rel, str) and rel for rel in listed)):
+            result['listed_shards'] = listed
     result['account_scope'] = fingerprint(library.get('account_dir') or root, result['wxid'],
                                           library.get('finder_account'))
     try:

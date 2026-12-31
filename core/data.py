@@ -13,6 +13,25 @@ from .sharing import sender_matches
 _TIME_ORDER = {type(None): 0, int: 1, float: 1, str: 2, bytes: 3}
 
 
+_SHARD_REASON = {
+    'missing': '缺失',
+    'unreadable': '无法读取',
+    'no_tables': '没有数据表，请检查快照是否完整',
+    'metadata_only': '仅有初始化表，未能核实当前分库清单和相邻消息库',
+    'unknown_tables': '没有找到可识别的消息表或会话映射表',
+    'table_read': '有数据页无法读取，请重新生成快照或使用完整备份',
+    'table_conflict': '存在两张同一会话的消息表，无法安全选取',
+    'missing_local_id': '有消息表无法识别本地消息编号列',
+    'missing_create_time': '有消息表无法识别消息时间列',
+    'missing_content': '有消息表无法识别正文和压缩内容列',
+}
+
+
+def shard_problem(problems):
+    first = next(iter(problems))
+    return f'{Path(first).name} {_SHARD_REASON[problems[first]]}'
+
+
 def time_bounds(start, end):
     conditions, args = [], []
     if start is not None:
@@ -37,7 +56,8 @@ class Archive:
         self.data = Wx4Data(library['root'], library.get('wxid', ''),
                             account_dir=library.get('media_dir') or library.get('account_dir'),
                             identity_from=identity_from, shard_errors=shard_errors,
-                            excluded_shards=excluded-recheck)
+                            excluded_shards=excluded-recheck,
+                            listed_shards=library.get('listed_shards', ()))
         try:
             if ((expected and expected != self.data.message_files)
                     or (recheck and set(shard_errors) != recheck)):

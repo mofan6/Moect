@@ -56,6 +56,25 @@ class McpServerTests(unittest.IsolatedAsyncioTestCase):
             log.seek(0)
             self.assertNotIn('Traceback',log.read())
 
+    async def test_initialized_shard_uses_live_inventory_only_for_complete_desktop_snapshots(self):
+        lib = json.loads(self.config.read_text(encoding='utf-8'))['library']
+        first, second = [Path('message')/f'message_{n}.db' for n in (0, 1)]
+        path = Path(lib['root'])/second
+        path.unlink()
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript('CREATE TABLE TimeStamp (id INTEGER); INSERT INTO TimeStamp VALUES (42);')
+        lib.update(account_dir=str(self.root/'account'), message_files=[str(first)],
+                   listed_shards=[str(first), str(second)])
+        self.select(lib)
+        async with self.connect() as client:
+            page = await self.read(client, 'read_messages', session_id=SESSION, limit=20)
+            self.assertEqual(len(page['messages']), 9)
+            self.assertNotIn('listed_shards', page)
+            for update in ({'excluded_shards':[str(second)]}, {'account_dir':''}, {'listed_shards':[None]}):
+                self.select({**lib, **update})
+                result = await client.call_tool('read_messages', {'session_id':SESSION})
+                self.assertTrue(result.isError, update)
+
     async def test_lists_searches_and_pages_without_writing_snapshot_settings(self):
         contents=self.config.read_bytes()
         async with self.connect() as client:

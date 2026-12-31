@@ -27,7 +27,7 @@ from datetime import datetime
 from decimal import Decimal,InvalidOperation
 from . import WECHAT_TIME_ZONE
 from .game_emojis import describe_game
-from .message_schema import message_rows, message_table, name_map, optional_rows, session_rows, table_name, voice_rows
+from .message_schema import UnsupportedMessageLayout, message_rows, message_table, name_map, optional_rows, session_rows, table_name, voice_rows
 
 try:
     import zstandard as zstd
@@ -384,15 +384,86 @@ def message_db_name(name):
     return match[1] + '.db' if match else None
 
 
-def _empty_biz_shard(con, tables):
-    # 压缩记录表可能不存在。仅对这两种空库检查数据页，避免把损坏的库当作空库。
-    if tables not in ({'TimeStamp'}, {'TimeStamp', 'wcdb_builtin_compression_record'}):
-        return False
+_METADATA_LAYOUTS = ({'TimeStamp'}, {'TimeStamp', 'wcdb_builtin_compression_record'})
+
+
+def _metadata_intact(con):
     try:
         row = con.execute('PRAGMA quick_check(1)').fetchone()
         return row is not None and row[0] == 'ok'
     except sqlite3.Error:
         return False
+
+
+def _has_chat_rows(con, tables):
+    return any(_has_rows(con, t) for t in tables if re.fullmatch(r'(?:Biz)?Msg_[0-9a-f]{32}', t))
+
+
+def _unused_successor(con, tables, previous, previous_tables, *, listed=False):
+    """A live inventory can confirm initialized shards. Unlisted backups need stronger evidence."""
+    try:
+        if listed:
+            # Only initialization tables passed quick_check. TimeStamp rows, WCDB
+            # bookkeeping and indexes are not chat records. Never ignore extra objects.
+            if con.execute("SELECT 1 FROM sqlite_master WHERE type NOT IN ('table','index') LIMIT 1").fetchone():
+                return False
+        else:
+            if (con.execute('PRAGMA freelist_count').fetchone()[0]
+                    or con.execute('PRAGMA schema_version').fetchone()[0] != len(tables)
+                    or con.execute("SELECT 1 FROM sqlite_master WHERE type <> 'table' LIMIT 1").fetchone()):
+                return False
+            for table in tables:
+                sql = f'PRAGMA table_info("{table}")'
+                if (con.execute(sql).fetchall() != previous.execute(sql).fetchall()
+                        or _has_rows(con, table)):
+                    return False
+        return _has_chat_rows(previous, previous_tables)
+    except sqlite3.Error:
+        return False
+
+
+def _has_rows(con, table):
+    # Avoid a covering index masking a broken table page. Only called on validated names.
+    return con.execute(f'SELECT 1 FROM "{table}" NOT INDEXED LIMIT 1').fetchone() is not None
+
+
+def _message_tables(con, tables, project=None):
+    """Remove an empty duplicate, but never guess between two populated tables."""
+    if con is None:
+        return False, 'unreadable'
+    physical = {t for t in tables if re.fullmatch(r'(?:Biz)?Msg_[0-9a-f]{32}', t)}
+    bad = set()
+    reason = None
+    for biz in physical:
+        if not biz.startswith('BizMsg_') or biz[3:] not in physical:
+            continue
+        regular = biz[3:]
+        try:
+            has_regular = _has_rows(con, regular)
+            has_biz = _has_rows(con, biz)
+        except sqlite3.Error:
+            reason = 'table_read'
+        else:
+            if has_regular != has_biz:
+                tables.discard(biz if has_regular else regular)
+                continue
+            reason = reason or 'table_conflict'
+        bad.update((regular, biz))
+    if project is not None:
+        for table in physical.intersection(tables) - bad:
+            try:
+                project(con, table)
+                _has_rows(con, table)
+            except sqlite3.Error:
+                reason = 'table_read'
+                bad.add(table)
+            except UnsupportedMessageLayout as exc:
+                reason = reason or exc.reason
+                bad.add(table)
+    tables.difference_update(bad)
+    if not physical and not any(re.fullmatch(r'Name2Id(?:_\d+)?', t, re.I) for t in tables):
+        reason = 'unknown_tables' if tables else 'no_tables'
+    return not physical.isdisjoint(tables), reason
 
 
 def _same_database(first, second):
@@ -467,7 +538,8 @@ class Wx4Data:
     """解密后数据的统一访问入口。"""
 
     def __init__(self, decrypted_dir: str, wxid: str = "", progress=None,
-                 account_dir: str | None = None, *, identity_from=None, shard_errors=None, excluded_shards=()):
+                 account_dir: str | None = None, *, identity_from=None, shard_errors=None, excluded_shards=(),
+                 listed_shards=()):
         self.root = decrypted_dir
         self.wxid = wxid
         self.progress = progress or (lambda m: None)
@@ -485,11 +557,12 @@ class Wx4Data:
         self.room_members: dict[str, list[str]] = {}
         self.rooms: dict[str, dict] = {}
         self.me: dict = {}
+        self.unused_message_files = set()
         self.msg_dbs: list[sqlite3.Connection] = []
         self.media_dbs: list[sqlite3.Connection] = []
         try:
-            self._scan_dbs(shard_errors, excluded_shards)
-            self._partial_snapshot = bool(excluded_shards or shard_errors)
+            self._scan_dbs(shard_errors, excluded_shards, set(map(Path, listed_shards)))
+            self._require_message_row = bool(excluded_shards or shard_errors or self.unused_message_files)
             if identity_from is None or identity_from.root != self.root:
                 self._load_contacts()
                 self._load_rooms()
@@ -508,7 +581,15 @@ class Wx4Data:
             raise
 
     # -- 库发现与连接 ------------------------------------------------------
-    def _scan_dbs(self, shard_errors, excluded_shards):
+    def _scan_dbs(self, shard_errors, excluded_shards, listed):
+        def reject(rel, reason):
+            if shard_errors is None:
+                raise ValueError(f'消息库 {rel} 无法读取或格式不完整，请检查备份或重新生成快照。')
+            shard_errors[rel] = reason
+
+        pending = []
+        healthy = {}
+        last = {}
         msg_found: list[tuple[str, sqlite3.Connection]] = []
         media_found: list[tuple[str, sqlite3.Connection]] = []
         for rel in self._iter_db_rel():
@@ -521,37 +602,47 @@ class Wx4Data:
             con = self._open(rel)
             if shard:
                 tables = self.tables_of(con)
-                if shard.startswith('biz_message_') and _empty_biz_shard(con, tables):
+                folder = os.path.dirname(rel)
+                number = int(shard[len('message_'):-len('.db')]) if shard.startswith('message_') else None
+                if number is not None:
+                    last[folder] = max(last.get(folder, -1), number)
+                if tables in _METADATA_LAYOUTS:
+                    if not _metadata_intact(con):
+                        reject(rel, 'table_read')
+                    elif number is not None:
+                        # Check ordinary rollover files only after seeing all siblings.
+                        pending.append((rel, folder, number, con, tables))
                     continue
-                physical = {t for t in tables if re.fullmatch(r'(?:Biz)?Msg_[0-9a-f]{32}', t)}
-                conflicts = {t for t in physical if t.startswith('BizMsg_') and t[3:] in physical}
-                bad = conflicts | {t[3:] for t in conflicts}
-                # Validate layouts at admission, not on every page. A malformed
-                # table must not take another conversation in this shard with it.
-                if shard_errors is not None:
-                    for table in physical - bad:
-                        try:
-                            self.message_rows(con, table)
-                            # A readable catalog can still point to a damaged data page.
-                            con.execute(f'SELECT 1 FROM "{table}" NOT INDEXED LIMIT 1').fetchone()
-                        except (sqlite3.Error, ValueError):
-                            bad.add(table)
-                if bad or (not physical and not any(re.fullmatch(r'Name2Id(?:_\d+)?', t, re.I) for t in tables)):
-                    if shard_errors is None:
-                        raise ValueError(f'消息库 {rel} 无法读取或格式不完整，请检查备份或重新生成快照。')
-                    shard_errors[rel] = 'unreadable' if con is None else 'schema'
-                    tables.difference_update(bad)
-                    if not physical - bad:
+                project = self.message_rows if shard_errors is not None else None
+                usable, reason = _message_tables(con, tables, project)
+                if reason:
+                    reject(rel, reason)
+                    if not usable:
                         continue
+                if usable and not reason and number is not None:
+                    healthy[folder, number] = (rel, con)
                 msg_found.append((rel, con))
             elif con is not None and re.fullmatch(r"media_\d*\.db", base):
                 media_found.append((rel, con))
+        for rel, folder, number, con, tables in pending:
+            prior = healthy.get((folder, number - 1))
+            verified = bool(prior and Path(rel) in listed and Path(prior[0]) in listed)
+            if (prior is None or (not verified and number != last[folder])
+                    or not _unused_successor(con, tables, prior[1], self.tables_of(prior[1]), listed=verified)):
+                reject(rel, 'metadata_only')
+            else:
+                self.unused_message_files.add(rel)
         msg_found.sort(key=lambda x: x[0])
         media_found.sort(key=lambda x: x[0])
         self.message_files = [rel for rel, _ in msg_found]
         self.msg_dbs = [c for _rel, c in msg_found]
         self.media_dbs = [c for _rel, c in media_found]
         self.progress("装载 %d 个消息库、%d 个语音库" % (len(self.msg_dbs), len(self.media_dbs)))
+
+    def verified_empty_files(self, candidates):
+        # Older snapshots also listed Name2Id-only shards. Presence alone is not evidence of messages.
+        return {rel for rel, con in zip(self.message_files, self.msg_dbs) if rel in candidates
+                and not _has_chat_rows(con, self.tables_of(con)) and _metadata_intact(con)}
 
     def _open(self, rel: str):
         if rel in self._conns:
@@ -806,7 +897,7 @@ class Wx4Data:
         t = self.msg_table_for(username)
         for con in self.msg_dbs:
             if physical := message_table(self.tables_of(con), t):
-                if self._partial_snapshot and con.execute(f'SELECT 1 FROM "{physical}" LIMIT 1').fetchone() is None:
+                if self._require_message_row and not _has_rows(con, physical):
                     continue
                 return True
         return False
