@@ -7,6 +7,29 @@ import {Database, Trash2} from 'lucide-react';
 
 const STORAGE_LIMITS = [1, 3, 5, 10, 20, 0];
 
+export function RestoreCacheButton({disabled,onConfirm}: {disabled:boolean; onConfirm:()=>Promise<void>}) {
+  const [open,setOpen] = useState(false);
+  const [shape,recordShape] = useDialogTriggerShape();
+  return <>
+    <Button variant="outline" className="rounded-full" disabled={disabled}
+      onClick={event=>{recordShape(event);setOpen(true)}}>恢复默认缓存位置</Button>
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogContent frosted triggerShape={shape} className="w-[calc(100%_-_2rem)] max-w-md p-6">
+        <div className="space-y-2">
+          <DialogTitle>恢复默认缓存位置</DialogTitle>
+          <DialogDescription className="text-sm leading-relaxed">
+            将断开当前归档，恢复本机默认缓存位置。原缓存和已导出的文件会保留。完成后请{!isMac&&'重新连接微信，或'}重新打开本地备份。
+          </DialogDescription>
+        </div>
+        <div className="mt-6 flex flex-wrap justify-end gap-2">
+          <Button variant="ghost" className="rounded-full" onClick={()=>setOpen(false)}>取消</Button>
+          <Button className="rounded-full" disabled={disabled} onClick={()=>{setOpen(false);void onConfirm()}}>恢复默认位置</Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  </>;
+}
+
 export function StoragePage({
   state,
   onChanged,
@@ -20,9 +43,7 @@ export function StoragePage({
     [busy, setBusy] = useState(false),
     [confirm, setConfirm] = useState(false);
   const [storageJob, setStorageJob] = useState("");
-  const [resetConfirm,setResetConfirm]=useState(false);
   const [cleanupTriggerShape, recordCleanupTriggerShape] = useDialogTriggerShape();
-  const [resetTriggerShape, recordResetTriggerShape] = useDialogTriggerShape();
   const [hidingHelp, setHidingHelp] = useState(false);
   const hideLimitHelp = async () => {
     setHidingHelp(true);
@@ -65,7 +86,11 @@ export function StoragePage({
     const sequence = ++loadSequence.current;
     setBusy(true);
     return call("storage_info")
-      .then((result) => { if (sequence === loadSequence.current) setData(result); })
+      .then(async (result) => {
+        if (sequence !== loadSequence.current) return;
+        setData(result);
+        if ((result.warning || "") !== (state.storage_warning || "")) await onChanged();
+      })
       .catch((error) => { if (sequence === loadSequence.current) onError(error); })
       .finally(() => { if (sequence === loadSequence.current) setBusy(false); });
   };
@@ -77,14 +102,13 @@ export function StoragePage({
     if (state.storage_busy) setBusy(false);
     else load();
     return () => { loadSequence.current += 1; };
-  }, [state.storage_dir, state.storage_busy, latestStorage?.id]);
+  }, [state.storage_dir, state.storage_busy, state.storage_warning, latestStorage?.id]);
   const active = state.tasks?.some((task: any) =>
     ["queued", "running"].includes(task.status),
   );
   const storageResult = latestStorage?.id === storageJob ? latestStorage : undefined;
   const act = async (action: string) => {
     setConfirm(false);
-    setResetConfirm(false);
     setBusy(true);
     try {
       const result = await call(action);
@@ -99,10 +123,12 @@ export function StoragePage({
   return (
     <section className="settings-card space-y-4">
       <header className="settings-card-heading"><h3><Database/>缓存与存储</h3></header>
-      {state.storage_warning && (
-        <p className="text-xs text-amber-700">{state.storage_warning}</p>
-      )}
-      <div className="storage-summary grid gap-3 rounded-xl bg-muted/30 p-4 text-xs">
+      {state.storage_warning ? (
+        <div role="alert" className="space-y-1 rounded-xl bg-muted/30 p-4 text-xs">
+          <p className="text-amber-700 dark:text-amber-300">{state.storage_warning}</p>
+          {data?.unavailable_path && <p className="break-all text-muted-foreground">{data.unavailable_path}</p>}
+        </div>
+      ) : <div className="storage-summary grid gap-3 rounded-xl bg-muted/30 p-4 text-xs">
         <div>
           缓存总占用{" "}
           <strong className="block mt-1 text-lg font-medium">
@@ -120,11 +146,11 @@ export function StoragePage({
             </div>
           ))}
         </div>
-      </div>
+      </div>}
       {data?.plugin_download_bytes>0&&<p className="text-xs text-muted-foreground">
         另有插件下载暂存 {formatBytes(data.plugin_download_bytes)}。清理后需重新下载，正在安装的插件不受影响。
       </p>}
-      {data?.incomplete && <p className="text-xs text-amber-700 dark:text-amber-300">部分缓存暂时无法统计，合计仅包含已读取的文件。</p>}
+      {!state.storage_warning && data?.incomplete && <p className="text-xs text-amber-700 dark:text-amber-300">部分缓存暂时无法统计，合计仅包含已读取的文件。</p>}
       <div className="storage-limit space-y-3">
         <div className="flex items-center justify-between gap-3 text-sm">
           <label htmlFor="storage-limit">缓存占用上限</label>
@@ -150,7 +176,7 @@ export function StoragePage({
         <Button
           variant="outline"
           className="rounded-full"
-          disabled={busy || active || state.storage_busy}
+          disabled={busy || active || state.storage_busy || !!state.storage_warning}
           onClick={() => act("choose_cache")}
         >
           更改缓存位置
@@ -158,7 +184,7 @@ export function StoragePage({
         <Button
           variant="outline"
           className="rounded-full"
-          disabled={busy || active || state.storage_busy}
+          disabled={busy || active || state.storage_busy || !!state.storage_warning}
           onClick={event => { recordCleanupTriggerShape(event); setConfirm(true); }}
         >
           清理过期快照与缓存
@@ -168,7 +194,8 @@ export function StoragePage({
             {busy ? "正在检查…" : "重新检查缓存"}
           </Button>
         )}
-        {state.storage_warning&&<Button variant="outline" className="rounded-full" disabled={busy||active||state.storage_busy} onClick={event=>{recordResetTriggerShape(event);setResetConfirm(true)}}>恢复默认缓存位置</Button>}
+        {state.storage_warning && <RestoreCacheButton disabled={busy||active||state.storage_busy}
+          onConfirm={()=>act('storage_reset')}/>}
       </div>
       {(state.storage_busy || storageResult?.detail) && (
         <p role="status" className={storageResult?.status === "failed" && !state.storage_busy ? "text-xs text-red-600 dark:text-red-400" : "text-xs text-primary"}>
@@ -188,20 +215,6 @@ export function StoragePage({
               取消
             </Button>
             <Button className="rounded-full" onClick={() => act("storage_cleanup")}>开始清理</Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-      <Dialog open={resetConfirm} onOpenChange={setResetConfirm}>
-        <DialogContent triggerShape={resetTriggerShape} className="w-[calc(100%_-_2rem)] max-w-md p-6">
-          <div className="space-y-2">
-            <DialogTitle>恢复默认缓存位置</DialogTitle>
-            <DialogDescription className="text-sm leading-relaxed">
-              将在本机默认位置重新生成缓存。完成后请{!isMac&&'重新连接微信，或'}重新打开本地备份。
-            </DialogDescription>
-          </div>
-          <div className="mt-6 flex flex-wrap justify-end gap-2">
-            <Button variant="ghost" className="rounded-full" onClick={()=>setResetConfirm(false)}>取消</Button>
-            <Button className="rounded-full" onClick={()=>act('storage_reset')}>恢复默认位置</Button>
           </div>
         </DialogContent>
       </Dialog>

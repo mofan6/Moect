@@ -8,6 +8,7 @@ import {CloseDialog} from './CloseDialog'
 import {SchedulePage} from './SchedulePage'
 import {AnnualPage} from './AnnualPage'
 import {SettingsPage} from './SettingsPage'
+import {RestoreCacheButton} from './StoragePage'
 import {PluginsPage,notifyPluginChanges,pluginUpdate,voiceEnabled,type Plugin} from './PluginsPage'
 import {useArtwork,artStyle,ThemeCompanion} from './PluginPass'
 import {AboutPage} from './AboutPage'
@@ -358,7 +359,21 @@ export function App(){
     }
   }
   const demo=async()=>{if(changingLibrary.current)return;changingLibrary.current=true;const returning=!!stateRef.current?.library?.demo;if(!returning)demoReturnTab.current=tab;try{const data=await call(returning?'return_from_demo':'demo');resetSessionView();update(data);if(data.library)await load();setTab(returning?demoReturnTab.current:'sessions')}catch(e){report(e)}finally{changingLibrary.current=false}}
-  const startConnect=async()=>{const epoch=libraryEpoch.current;setConnecting(true);try{const result=await call('connect',{accountId:account});if(epoch!==libraryEpoch.current)return;connectJob.current=result.job;autoConnect.current=false;quietConnect.current=false;setConnectOpen(false);setTab('tasks');void refresh()}catch(e){if(epoch===libraryEpoch.current)setConnectError((e as Error).message)}finally{setConnecting(false)}}
+  const restoreConnectionCache=async()=>{
+    if(changingLibrary.current)return
+    changingLibrary.current=true
+    setConnecting(true)
+    try{
+      const next=await call('storage_reset')
+      resetSessionView()
+      update(next)
+      setDetected((previous:any)=>previous && {...previous,accounts:previous.accounts.map((item:any)=>({...item,connected:false}))})
+      setConnectError('')
+      toast.success('已恢复默认缓存位置，请重新连接')
+    }catch(error){setConnectError((error as Error).message)}
+    finally{changingLibrary.current=false;setConnecting(false)}
+  }
+  const startConnect=async()=>{const epoch=libraryEpoch.current;setConnecting(true);try{const result=await call('connect',{accountId:account});if(epoch!==libraryEpoch.current)return;connectJob.current=result.job;autoConnect.current=false;quietConnect.current=false;setConnectOpen(false);setTab('tasks');void refresh()}catch(e){if(epoch===libraryEpoch.current){setConnectError((e as Error).message);void refresh()}}finally{setConnecting(false)}}
   const reconnect=async(quiet=false)=>{
     const epoch=libraryEpoch.current;setConnecting(true)
     try{
@@ -528,7 +543,11 @@ export function App(){
       </div>}
       <button className="shrink-0 self-start text-xs text-muted-foreground hover:text-foreground" onClick={async()=>{const epoch=libraryEpoch.current;try{const a=await call('choose_storage');if(epoch!==libraryEpoch.current)return;if(!a.cancelled){const accounts=a.accounts||[a];const added=new Set(accounts.map((item:any)=>item.id));setDetected({...detected,accounts:[...(detected?.accounts||[]).filter((item:any)=>!added.has(item.id)),...accounts]});setAccount(accounts[0]?.id||'')}}catch(e){setConnectError((e as Error).message)}}}>手动选择数据目录</button>
     </>}
-    {connectError&&<p className="shrink-0 text-sm text-red-600">{connectError}</p>}
+    {(connectError||state.storage_warning)&&<div className="shrink-0 space-y-3">
+      <p role="alert" className="text-sm text-red-600 dark:text-red-400">{connectError||state.storage_warning}</p>
+      {state.storage_warning&&<RestoreCacheButton disabled={connectBusy||state.storage_busy||tasks.some((task:any)=>active(task.status))}
+        onConfirm={restoreConnectionCache}/>}
+    </div>}
     <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 mt-2">
       {state.library&&!detected?.accounts.some((a:any)=>a.connected)&&<Button variant="ghost" className="rounded-full text-primary mr-auto" onClick={logout}><LogOut className="w-4 h-4 mr-1.5"/>退出登录</Button>}
       <Button variant="ghost" className="rounded-full" onClick={openConnect}>重新检测</Button>

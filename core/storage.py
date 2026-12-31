@@ -7,6 +7,7 @@ import shutil
 import stat
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from .config_file import locked_file
 from .paths import is_link, is_link_stat, sqlite_stamp
 
@@ -60,20 +61,70 @@ def files_below(root, cancel=lambda: None):
         yield path
 
 
+class CacheLocationError(ValueError):
+    """A fixed, user-facing reason. Never echo a filesystem exception."""
+
+
 def managed_root(service, root):
-    checked_path(root)
-    if not root.is_dir():
-        raise ValueError('缓存磁盘暂不可用。')
+    if not root.is_absolute():
+        raise CacheLocationError('保存的缓存路径无效。')
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        raise CacheLocationError('找不到原缓存目录，请确认目录和磁盘是否可用。') from None
+    try:
+        checked_path(root)
+    except (ValueError, RuntimeError):
+        raise CacheLocationError('缓存目录包含外部链接，无法安全使用。') from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise CacheLocationError('原缓存位置已被文件占用。')
     if root == service.root.resolve():
         return root
+    # A folder with the old name may belong to someone else, even after a disk reconnect.
+    path = root/'.moect-storage.json'
     try:
-        path = root/'.moect-storage.json'
-        marker = json.loads(path.read_text(encoding='utf-8')) if not is_link(path) else None
-        if isinstance(marker, dict) and marker.get('owner') == service.config['storage_id']:
-            return root
-    except (OSError, ValueError, KeyError):
-        pass
-    raise ValueError('该目录不是此软件管理的缓存目录。')
+        info = path.lstat()
+        if is_link_stat(info) or not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+            raise CacheLocationError('缓存目录的归属标记异常，无法安全使用。')
+        marker = json.loads(path.read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        raise CacheLocationError('缓存目录的归属标记已丢失，无法确认原缓存。') from None
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        raise CacheLocationError('缓存目录的归属标记已损坏。') from None
+    owner = service.config.get('storage_id')
+    if not owner or not isinstance(marker, dict) or marker.get('owner') != owner:
+        raise CacheLocationError('缓存目录与当前 Moect 配置不匹配。')
+    return root
+
+
+def check_snapshot_location(profile, config, snapshot):
+    """A reconnected disk must still own the selected snapshot. External backups are independent."""
+    configured = config.get('storage_dir')
+    if not isinstance(configured, str) or not configured:
+        return
+    path = Path(snapshot)
+    if not path.is_relative_to(Path(configured)/'archives'):
+        return
+    _, warning = configured_location(SimpleNamespace(root=profile, config=config))
+    if warning:
+        raise CacheLocationError(warning)
+    checked_path(path)
+
+
+def configured_location(service):
+    default = service.root.resolve()
+    configured = service.config.get('storage_dir')
+    if not configured:
+        return default, ''
+    try:
+        return managed_root(service, Path(configured)), ''
+    except CacheLocationError as exc:
+        reason = str(exc)
+    except PermissionError:
+        reason = '没有权限读取原缓存目录或归属标记。'
+    except (OSError, ValueError, RuntimeError):
+        reason = '无法读取原缓存目录，请检查路径和磁盘。'
+    return default, reason + '请在「设置 → 缓存与存储」重新检查或恢复默认位置。'
 
 
 def check_backup_destination(path, library):

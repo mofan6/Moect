@@ -147,6 +147,80 @@ class BackupIntegrityTests(unittest.TestCase):
                 finally:
                     path.unlink()
 
+    def test_verified_unused_successor_keeps_all_messages_after_reopen(self):
+        # The rollover file is physically present but has never had message tables.
+        self.add_shard('message_1.db', BIZ_METADATA)
+        for layout in (('TimeStamp',), BIZ_METADATA):
+            with self.subTest(layout=layout):
+                extra = self.add_shard('message_2.db', layout)
+                original = extra.read_bytes()
+                problems = {}
+                with closing(Archive(self.library, shard_errors=problems)) as archive:
+                    self.assertFalse(problems)
+                    self.assertEqual(len(archive.data.message_files), 2)
+                    self.assertEqual(archive.data.unused_message_files, {str(extra.relative_to(self.base))})
+                    saved = dict(self.library, message_files=archive.data.message_files)
+                self.assert_count(12, saved)
+                self.assertEqual(original, extra.read_bytes())
+                extra.unlink()
+
+    def test_unverified_ordinary_shard_stays_partial(self):
+        self.add_shard('message_1.db', ('TimeStamp',))
+        for sql in ('INSERT INTO TimeStamp VALUES (1)',
+                    'ALTER TABLE TimeStamp ADD COLUMN additional TEXT',
+                    'CREATE TABLE removed(id); DROP TABLE removed',
+                    'CREATE VIEW placeholder AS SELECT * FROM TimeStamp'):
+            with self.subTest(sql=sql):
+                extra = self.add_shard('message_2.db', ('TimeStamp',))
+                with closing(sqlite3.connect(extra)) as db, db:
+                    db.executescript(sql)
+                problems = {}
+                with closing(Archive(self.library, shard_errors=problems)) as archive:
+                    self.assertEqual(list(problems.values()), ['metadata_only'])
+                    self.assertEqual(archive.message_count(SESSION, {}), 12)
+                with self.assertRaisesRegex(ValueError, 'message_2.db'):
+                    Archive(self.library).close()
+                extra.unlink()
+
+    def test_idle_shard_cannot_be_in_the_middle_or_cross_directories(self):
+        self.add_shard('message_1.db', ('TimeStamp',))
+        extra = self.add_shard('message_2.db', ('TimeStamp',))
+        later = self.shard.with_name('message_3.db')
+        shutil.copyfile(self.shard, later)
+        with self.assertRaisesRegex(ValueError, 'message_2.db'):
+            Archive(self.library).close()
+        later.unlink()
+        nested = extra.parent/'other'
+        nested.mkdir()
+        extra.rename(nested/extra.name)
+        with self.assertRaisesRegex(ValueError, 'message_2.db'):
+            Archive(self.library).close()
+
+    def test_empty_shadow_table_does_not_mask_real_messages(self):
+        from wx4.reader import Wx4Data
+        table = Wx4Data.msg_table_for(SESSION)
+        with closing(sqlite3.connect(self.shard)) as db, db:
+            db.execute(f'CREATE TABLE "Biz{table}" AS SELECT * FROM "{table}" WHERE 0')
+        for index in range(2):
+            with self.subTest(populated_business=index):
+                problems = {}
+                with closing(Archive(self.library, shard_errors=problems)) as archive:
+                    self.assertFalse(problems)
+                    self.assertEqual(len(list(archive.messages(SESSION))), 12)
+                self.assert_count(12)
+            if not index:
+                with closing(sqlite3.connect(self.shard)) as db, db:
+                    db.execute(f'INSERT INTO "Biz{table}" SELECT * FROM "{table}"')
+                    db.execute(f'DELETE FROM "{table}"')
+        with closing(sqlite3.connect(self.shard)) as db, db:
+            db.execute(f'INSERT INTO "{table}" SELECT * FROM "Biz{table}"')
+        problems = {}
+        with closing(Archive(self.library, shard_errors=problems)) as archive:
+            self.assertEqual(list(problems.values()), ['table_conflict'])
+            self.assertEqual(archive.message_count(SESSION, {}), 6)
+        with self.assertRaisesRegex(ValueError, 'message_1.db'):
+            Archive(self.library).close()
+
     def test_only_empty_biz_shard_cannot_replace_current_backup(self):
         service, previous = self.service_with_backup()
         self.shard.unlink()

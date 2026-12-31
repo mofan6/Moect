@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from functools import cached_property
 
 from .annual import AnnualReports, MAX_POSTER_URL
-from .data import Archive, validate_root
+from .data import Archive, validate_root, shard_problem
 from .demo import DemoArchive
 from .exporting import FORMATS, export_index, export_session, clean, export_folder_name, safe_name, time_span, unused_folder
 from .sqlite_export import arrange_sqlite_media, merge_sqlite_exports
@@ -255,7 +255,7 @@ class Service:
             for field in ('wxid','account_dir','assets_root','media_dir','assets_revision','media_revision','finder_account','backup_id'):
                 if field in library and not isinstance(library[field], str):
                     library.pop(field)
-            for field in ('excluded_shards', 'message_files'):
+            for field in ('excluded_shards', 'message_files', 'listed_shards'):
                 paths = library.get(field)
                 if not isinstance(paths, list) or not all(isinstance(path, str) and path for path in paths):
                     library.pop(field, None)
@@ -300,14 +300,7 @@ class Service:
         self.library = self.config.get('library')
         if not isinstance(self.config.get('storage_id'), str) or not self.config['storage_id']:
             self.config['storage_id'] = uuid.uuid4().hex
-        self.storage_root = self.root.resolve()
-        self.storage_warning = ''
-        try:
-            configured_root = self.config.get('storage_dir')
-            if configured_root:
-                self.storage_root = storage.managed_root(self, Path(configured_root).absolute())
-        except (OSError, ValueError):
-            self.storage_warning = '设置的缓存目录暂不可用，请连接原磁盘后再使用缓存或迁移。'
+        self.storage_root, self.storage_warning = storage.configured_location(self)
         self._demo_previous = None
         try:self.config['session_sort']=session_sort(self.config.get('session_sort'))
         except ValueError:self.config['session_sort']={'field':'lastActivity','order':'desc'}
@@ -388,6 +381,7 @@ class Service:
             raise ValueError('聊天快照不可用，请重新连接微信。')
         if lib.get('demo'):
             return DemoArchive()
+        storage.check_snapshot_location(self.root, self.config, lib['root'])
         ids = snapshot.names.keys() if snapshot and snapshot.root == lib['root'] else None
         return Archive(lib, cache_root=cache_root, identity_from=identity_from, session_ids=ids, only_session=only_session)
 
@@ -804,7 +798,7 @@ class Service:
                 self.hydrate_profile(archive, lib)
                 if problems:
                     lib['excluded_shards'] = sorted(problems)
-                    detail = f'有 {len(problems)} 个数据库异常，仍能打开 {len(sessions)} 个会话，记录可能不完整。'
+                    detail = f'{shard_problem(problems)}。共 {len(problems)} 个数据库异常，可打开 {len(sessions)} 个会话，记录可能不完整。'
                     stamp = storage.snapshot_stamp(root, partial=True)
             with self.lock:
                 if self._closed or epoch != self._library_epoch:
@@ -863,6 +857,7 @@ class Service:
                 raise ValueError('请重新检测并选择微信账号。')
             if any(t['kind']=='connect' and t['status'] in ('queued','running') for t in self.config['tasks']):
                 raise ValueError('正在连接并整理微信，请等待当前任务完成。')
+            self._recheck_storage()
             account = dict(self.accounts[account_id])
             job = self._new_job('connect', '连接微信 · ' + account['dir_name'])
             job['demo'] = False
@@ -1142,6 +1137,7 @@ class Service:
 
     def preview_incremental(self, job_id=None, *, folder=None, request=None):
         with self.lock:
+            self._require_storage()
             library = dict(self.library or {})
             if library.get('excluded_shards'):
                 raise ValueError('当前备份不完整，请先打开完整备份再增量更新。')
@@ -1185,7 +1181,8 @@ class Service:
 
     def _start_incremental(self, plan, direction, *, schedule=None, media_guard=None):
         with self.lock:
-            if plan['epoch'] != self._library_epoch:
+            self._require_storage()
+            if plan['epoch'] != self._library_epoch or (self.library or {}).get('excluded_shards'):
                 raise ValueError(incremental.STALE)
             if any(t.get('folder') == str(plan['entry'].parent) and t['status'] in ('queued','running')
                    for t in self.config['tasks']):
@@ -1343,6 +1340,7 @@ class Service:
 
     def export(self, payload, *, previous=None, schedule=None):
         with self.lock:
+            self._require_storage()
             library = dict(self.library or {})
             scope = self._check_session_scope(payload.get('scope'))
             requested = payload.get('sessions') or []
@@ -1838,6 +1836,7 @@ class Service:
         from .account_assets import open_asset_db,tables
         payload=dict(payload or {});prepare_stickers=payload.get('kind')=='stickers'
         with self.lock:
+            self._require_storage()
             self._assets_revision(payload.get('assetsRevision'))
             library=dict(self.library or {});epoch=self._library_epoch
             if not library.get('account_dir') or library.get('demo'):raise ValueError('请先连接本机微信账号，再刷新资源快照。')
@@ -1917,6 +1916,7 @@ class Service:
         kind=payload.get('kind')
         if kind not in ('stickers','moments','favorites'):raise ValueError('不支持的资源类型')
         with self.lock:
+            self._require_storage()
             revision=self._assets_revision(payload.get('assetsRevision'))
             library=dict(self.library or {})
             storage_epoch = self._storage_epoch
@@ -2123,20 +2123,37 @@ class Service:
             if job is None:
                 with self.lock:self._maintenance = False
 
+    def _require_storage(self):
+        # Revalidate at the action boundary. The disk can change after a preview.
+        self._recheck_storage()
+        if self.storage_warning:
+            raise ValueError(self.storage_warning)
+
+    def _recheck_storage(self):
+        # Called under self.lock, before capturing a task's library and storage epochs.
+        if not self.config.get('storage_dir') or self._maintenance:
+            return
+        root, warning = storage.configured_location(self)
+        if warning:
+            self.storage_warning = warning
+            return
+        if not self.storage_warning and root == self.storage_root:
+            return
+        if self._cache_readers or any(t['status'] in ('running', 'queued') for t in self.config['tasks']):
+            return
+        self.storage_root, self.storage_warning = root, ''
+        self._storage_epoch += 1
+        self._invalidate_connections()
+        if self._storage_history_pending or self._startup_limit_is_current():
+            self._schedule_storage_check(10)
+
     def get_storage_info(self):
         with self.lock:
-            if (self.storage_warning and self.config.get('storage_dir') and not self._maintenance
-                    and not self._cache_readers and not any(t['status'] in ('running','queued') for t in self.config['tasks'])):
-                try:
-                    root = storage.managed_root(self, Path(self.config['storage_dir']).absolute())
-                except (OSError, ValueError):
-                    pass
-                else:
-                    self.storage_root, self.storage_warning = root, ''
-                    self._storage_epoch += 1
-                    self._invalidate_connections()
-                    if self._storage_history_pending or self._startup_limit_is_current():
-                        self._schedule_storage_check(10)
+            self._recheck_storage()
+            if self.storage_warning:
+                # Do not count the fallback directory as the selected location.
+                return {'path': str(self.storage_root), 'roots': [], 'warning': self.storage_warning,
+                        'unavailable_path': self.config.get('storage_dir', ''), 'incomplete': True, 'bytes': 0}
         with self.cache_access():
             return dict(storage.storage_info(self),plugin_download_bytes=self.plugins.download_cache())
 
@@ -2158,8 +2175,7 @@ class Service:
 
     def storage_job(self, kind, directory=None):
         with self.lock:
-            if self.storage_warning:
-                raise ValueError(self.storage_warning)
+            self._require_storage()
             if self._maintenance or self._cache_readers or any(t['status'] in ('running', 'queued') for t in self.config['tasks']):
                 raise ValueError('请等待导出、连接或预览加载完成后，再管理缓存。')
             self._maintenance = True
@@ -2182,7 +2198,9 @@ class Service:
             configured = self.config.get('storage_dir')
             if configured and Path(configured).is_absolute() and Path(configured) != default_root:
                 self.config['storage_history'] = list(dict.fromkeys([*self.config['storage_history'], configured]))
-            self.config.update(storage_dir=str(default_root), library=None)
+            # Keep the default portable across profile moves. No absolute override is needed.
+            self.config.pop('storage_dir', None)
+            self.config['library'] = None
             self.library, self._demo_previous = None, None
             try:
                 self.save()

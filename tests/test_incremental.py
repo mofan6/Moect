@@ -75,6 +75,33 @@ class IncrementalExportTests(unittest.TestCase):
             return
         self.assertEqual(task['status'], 'failed', task['detail'])
 
+    def test_incremental_rechecks_cache_ownership_after_preview(self):
+        cache = self.root/'custom'/'MoectData'
+        cache.mkdir(parents=True)
+        marker = cache/'.moect-storage.json'
+        owner = json.dumps({'owner': self.service.config['storage_id']})
+        marker.write_text(owner, encoding='utf-8')
+        self.service.config['storage_dir'] = str(cache)
+        original = self.export()
+        self.add(17)
+        preview = self.preview(original)
+        folder = self.service.task_file(original['id']).parent
+        before = files(folder)
+        marker.write_text('{"owner":"another"}', encoding='utf-8')
+        with patch.object(self.service.pool, 'submit') as submit:
+            with self.assertRaisesRegex(ValueError, '不匹配'):
+                self.service.start_incremental(preview['token'])
+            with self.assertRaisesRegex(ValueError, '不匹配'):
+                self.preview(original)
+            with self.assertRaisesRegex(ValueError, '不匹配'):
+                self.service.export_account({'kind': 'favorites'})
+            submit.assert_not_called()
+        self.assertEqual(files(folder), before)
+        marker.write_text(owner, encoding='utf-8')
+        updated = self.start(self.preview(original))
+        self.assertEqual(updated['status'], 'completed', updated['detail'])
+        self.assertEqual(updated['count'], original['count'] + 1)
+
     def test_other_formats_content_filters_and_zip_are_ineligible(self):
         self.service.library = sqlite_fixture(self.root/'others')
         for options in ({'format':'txt'}, {'query':'message'}, {'kind':'image'},
