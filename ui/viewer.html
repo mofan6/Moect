@@ -108,7 +108,21 @@ function renderResources(parent,message,filter=()=>true){
   if(playable){
    const el=document.createElement(media==='image'?'img':media);el.className='attachment'+(message.kind==='emoji'?' emoji':'')+(r.role==='thumbnail'?' thumbnail':'');el.src=path;
    if(r.kind==='image'){el.alt=message.kind==='emoji'?'表情':r.role==='thumbnail'?'缩略图':'图片';el.loading='lazy';const a=anchor(block,r.path,'',true);if(a)a.append(el)}else{el.controls=true;el.preload='metadata';el.setAttribute('playsinline','');block.append(el)}
-   el.onerror=()=>{if(block.querySelector('.resource-note'))return;const note=document.createElement('small');note.className='resource-note';note.textContent='浏览器未能加载这个资源。';block.append(note);anchor(block,r.path,'打开原文件',true)};
+   let usedBackup=false;
+   el.onerror=()=>{
+    const note=block.querySelector('.resource-note')||element('small','resource-note');
+    if(!note.parentNode){block.append(note);anchor(block,r.path,'打开原文件',true)}
+    const backup=!usedBackup&&message.kind==='image'&&r===preferredImage&&images.find(item=>
+     item.role==='thumbnail'&&filter(item)&&localPath(item.path)!==path);
+    if(backup&&el.parentElement?.tagName==='A'){
+     usedBackup=true;
+     note.textContent='完整图片无法加载，已改用归档中的缩略图。';
+     el.classList.add('thumbnail');el.alt='缩略图';
+     el.parentElement.href=el.src=localPath(backup.path);
+     return
+    }
+    note.textContent='浏览器未能加载这个资源。'
+   };
   }
   if(!playable){
    const label=['image','emoji'].includes(message.kind)?(r.status==='encrypted'?'下载未解密原文件':'下载原文件'):(r.status==='encrypted'?'未解密文件：':r.status==='available'?'打开附件：':'原文件：')+r.name;

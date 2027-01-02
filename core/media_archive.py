@@ -277,7 +277,7 @@ class MediaArchive:
             if s.task_file(task['id']) != entry:
                 raise ValueError('归档位置已变化，请恢复原位置。')
             summary = task.get('resource_summary')
-            if summary and not any(summary.get(failure) for failure in FAILURES):
+            if summary and not any(summary.get(key) for key in (*FAILURES, 'image_cached', 'image_thumbnail', 'image_missing')):
                 return 0
         with s.read_archive(library) as archive:
             path = incremental.locate(entry.parent)

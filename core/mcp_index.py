@@ -60,7 +60,10 @@ def _stamp(raw, names, owner, is_group, context):
         if not is_group or (isinstance(body, str) and not raw['compress_content'] and
                             ('\n' not in body or (sender and body.lstrip().startswith(f'{sender}:\n')))):
             return _digest(owner, sender, tuple(raw))
-    if normalize_local_type(raw['local_type']) == 50:
+    kind = normalize_local_type(raw['local_type'])
+    if kind in (49, 11001, 11002):
+        return _digest(context, tuple(raw), 'appmsg-2')
+    if kind == 50:
         return _digest(context, tuple(raw), CALL_TEXT_VERSION)
     return _digest(context, tuple(raw))
 

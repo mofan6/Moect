@@ -452,6 +452,87 @@ class ResourceStore:
         if len(matches) == 1:
             yield matches.pop()
 
+    def _display_image(self, msg, *, thumbnail=False):
+        """Resolve the desktop display cache only for one unambiguous, top-level image."""
+        from datetime import datetime
+        from wx4 import WECHAT_TIME_ZONE
+        from .media_codec import raster_payload, valid_image
+
+        local, ts = msg.get('local_id'), msg.get('create_time')
+        if (type(local) is not int or local <= 0 or type(ts) is not int or ts <= 0
+                or not getattr(self.data, '_account_dir', None) or not getattr(self.data, 'msg_dbs', None)):
+            return None
+        try:
+            month = datetime.fromtimestamp(ts, WECHAT_TIME_ZONE).strftime('%Y-%m')
+            table = self.data.msg_table_for(self.session)
+            folder = Path(self.data.account_dir())/'cache'/month/'Message'/table[4:]
+            name = f'{local}_{ts}'
+            if thumbnail:
+                paths = (folder/'Thumb'/(name+'_thumb.jpg'),)
+            else:
+                paths = (folder/'ImageTemp'/(name+'_hd_temp_convert'),
+                         folder/'ImageTemp'/(name+'_mid_temp_convert'))
+            for path in paths:
+                if not path.is_file() or not 0 < path.stat().st_size <= 32 * 1024**2:
+                    continue
+                if path.resolve() != path.absolute():
+                    continue
+                # Filename has no shard or server ID. Never guess across collisions.
+                owners = []
+                for shard, db in enumerate(self.data.msg_dbs):
+                    physical = message_table(self.data.tables_of(db), table)
+                    if not physical:
+                        continue
+                    source = self.data.message_rows(db, physical)
+                    rows = db.execute(f'SELECT server_id,local_type FROM {source} '
+                                      'WHERE local_id=? AND create_time=? LIMIT 2', (local, ts))
+                    owners.extend((shard, str(sid or ''), normalize_local_type(kind)) for sid, kind in rows)
+                if owners != [(msg['shard'], msg['server_id'], 3)]:
+                    return None
+                with path.open('rb') as stream:
+                    blob = stream.read(32 * 1024**2 + 1)
+                if len(blob) <= 32 * 1024**2 and valid_image(blob):
+                    return raster_payload(blob)
+        except (OSError, ValueError, RuntimeError, OverflowError, sqlite3.Error):
+            pass
+        return None
+
+    def _supplement_image(self, msg, resources, repair, fill_blank):
+        # Keep originals ahead of temporary conversions and never treat a thumbnail as an original.
+        from .media_preview import saved_preview
+        saved = None if self.preview else saved_preview(self.data, self.session, msg)
+        thumbnails = [r for r in resources if r.get('status') == 'available' and r.get('kind') == 'image'
+                      and (r.get('role') == 'thumbnail' or r.get('quality') == 'cached')]
+        origin = 'preview_cache'
+        if saved and saved[1] == 'original':
+            blob, quality = saved
+        elif image := self._display_image(msg):
+            blob, quality, origin = image, 'cached', 'display_cache'
+        elif saved and saved[1] == 'cached':
+            blob, quality = saved
+        elif thumbnails or (repair and not fill_blank):
+            return None
+        elif saved:
+            blob, quality = saved
+        elif image := self._display_image(msg, thumbnail=True):
+            blob, quality, origin = image, 'thumbnail', 'display_cache'
+        else:
+            return None
+        if quality == 'cached':
+            if saved and saved[1] == 'cached' and origin == 'display_cache' and image_area(saved[0]) > image_area(blob):
+                blob, origin = saved[0], 'preview_cache'
+            if thumbnails:
+                area = image_area(blob)
+                if any((r.get('_pixel_area') or image_area(self.out/r['path'])) >= area for r in thumbnails):
+                    return None
+        digest = hashlib.sha256(blob)
+        role = 'thumbnail' if quality == 'thumbnail' else 'main'
+        item = self._copy('photo-'+digest.hexdigest(), 'image', blob, '.'+image_type(blob)[0], role=role)
+        item.update(quality=quality, source=origin)
+        if repair:
+            msg['_media_stamp'] = digest.digest()
+        return item
+
     def _candidates(self,msg):
         # A card can also carry unrelated account icons, thumbnails and URL hashes.
         # Only the selected video node can identify a local playback file.
@@ -893,7 +974,7 @@ class ResourceStore:
                 resources.append(self._copy(identity,'original',blob,voice_extension(blob),status='unsupported'))
         return False
 
-    def enrich(self,msg,depth=0,*,repair=False):
+    def enrich(self,msg,depth=0,*,repair=False,fill_blank=False):
         self.cancel()
         if depth==0:self.forward_remaining=5000
         msg=dict(msg);msg['extra']=dict(msg.get('extra') or {})
@@ -953,7 +1034,7 @@ class ResourceStore:
                             too_large = True
                             continue
                         thumb=thumbnail_candidate(source,msg.get('_media') or {})
-                        if repair and thumb:continue
+                        if repair and thumb and not fill_blank:continue
                         # Repeated images share an output, but each message needs its own
                         # mutable paths and resource counts. Never cache failures or file bytes.
                         stamp=(source,info.st_size,info.st_mtime_ns,info.st_ino,thumb,repair)
@@ -978,6 +1059,9 @@ class ResourceStore:
                             first=len(resources)
                             resource=self._copy(source,'image',image,'.'+image_type(image)[0],role='thumbnail' if thumb else 'main')
                             resource['quality']='thumbnail' if thumb else 'cached' if source.stem.lower().endswith('_c') else 'original'
+                            if kind == 'image' and not self.probe and resource['quality'] != 'original':
+                                # The asynchronous export writer may not have flushed the file yet.
+                                resource['_pixel_area'] = image_area(image)
                             if self.preview and resource['quality']!='original':self.preview_dir=source.parent
                             if repair:msg['_media_stamp']=hashlib.sha256(image).digest()
                             resources.append(resource)
@@ -1031,8 +1115,31 @@ class ResourceStore:
         if not skip and skip_all and any(h.get('role') in ('thumbnail','source_icon') for h in (msg.get('_media') or {}).get('urls',[])):
             self._skip(msg,'卡片图片')
         network_diagnostics=[] if repair or skip or skip_all else self._network(msg,resources)
-        main=any(r['status']=='available' and r['role']=='main' for r in resources)
-        if repair and not main:return None
+        primary = next((r for r in resources if r['status']=='available' and r['role']=='main'), None)
+        main = primary is not None
+        # A display-size file is a preview, even when it is the primary resource.
+        if kind == 'image' and not skip and (not main or primary.get('quality') == 'cached'):
+            direct = not depth and not msg.get('_forward_item')
+            extra = None
+            if not extra and direct and msg.get('session') == self.session and msg.get('type') == 3:
+                extra = self._supplement_image(msg, resources, repair, fill_blank)
+            if extra:
+                if primary:
+                    primary['role'] = 'thumbnail'
+                resources.insert(0, extra)
+                primary = extra
+                main = extra['role'] == 'main'
+                image_diagnostics = {'source': extra['source']}
+                if extra['source'] == 'preview_cache' and extra['quality'] == 'original':
+                    msg['resource_notice'] = '已从本机预览缓存补回图片。'
+            if main and primary.get('quality') == 'cached':
+                msg['resource_notice'] = '已使用本地显示图，尚未匹配到原图。'
+            if not self.probe:
+                for resource in resources:
+                    resource.pop('_pixel_area', None)
+        if repair and not main and not (fill_blank and any(
+                r.get('role') == 'thumbnail' and r['status'] == 'available' for r in resources)):
+            return None
         if kind in ('image','emoji','video','voice','file') and not main and not skip:
             status='missing'
             if fallback:
@@ -1084,10 +1191,26 @@ class ResourceStore:
                     'silk_decoder_unavailable':'SILK 语音解码组件未能加载，已保留原始文件。',
                     'silk_decode_failed':'SILK 语音解码未成功，已保留原始文件。',
                 }.get(reason,'语音数据未能转换为可播放格式，已保留原始文件。')
+            if status == 'missing' and not (unavailable or too_large or msg.get('_media_ambiguous')):
+                if self.preview and kind == 'emoji':
+                    msg['resource_notice'] = '预览只读取本地缓存，未找到可用表情。'
+                if kind == 'image':
+                    if self.preview:
+                        msg['resource_notice'] = '当前备份中未匹配到图片。预览仅查本地，请补齐图片后重试。'
+                    elif any(d.get('status') == 'download_failed' for d in network_diagnostics):
+                        msg['resource_notice'] = '未找到本地图片，在线下载也未成功。已保留消息。'
+                    elif self.remote_media and any(d.get('status') in ('cached', 'downloaded') for d in network_diagnostics):
+                        msg['resource_notice'] = '未匹配到可用图片，备用文件无法读取。已保留消息。'
+                    else:
+                        msg['resource_notice'] = '备份中未匹配到图片，已保留消息。请补齐备份中的图片后重新导出。'
             if any(r['role']=='thumbnail' for r in resources):
-                msg['resource_notice']=('已显示本机缩略图，原图尚未缓存或未能取得。' if status=='missing'
+                msg['resource_notice']=('仅找到缩略图，尚未匹配到原图。' if status=='missing'
                     else '已提供缩略图；'+msg['resource_notice'])
         msg['resources']=resources
+        if kind == 'image' and not skip:
+            from .incremental_media import photo_gap
+            if category := photo_gap(msg):
+                self.stats[category] = self.stats.get(category, 0) + 1
         if kind=='quote':
             if depth<6:msg['quote']=self._quote(msg,depth)
             if not self.preferences['include_system_messages']:
