@@ -71,6 +71,8 @@ class Archive:
                 if not session or 'SessionTable' not in self.data.tables_of(self.data._conns.get(session)):
                     raise ValueError('会话库已变化，请重新打开备份或刷新快照。')
             self.data.cache_root = cache_root or library.get('storage_root')
+            self.data.preview_scope = {k: library.get(k) for k in (
+                'root', 'wxid', 'account_dir', 'finder_account', 'media_revision')}
             for con in self.data._conns.values():
                 if con:
                     con.execute('PRAGMA query_only=ON')

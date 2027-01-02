@@ -116,8 +116,24 @@ def normalize_local_type(t) -> int:
     return base & 0xFF
 
 
+# Some desktop records put a document declaration *inside* the msg envelope.
+# Touch only that boundary, never literal declarations in CDATA or quoted text.
+_INNER_DECL = re.compile(
+    r'\A((?:<\?xml\s[^?]{1,256}\?>\s*)?<msg(?:\s[^>]{0,512})?>\s*)'
+    r'\ufeff?<\?xml\s[^?]{1,256}\?>\s*(?=<appmsg(?:\s|>))')
+_XML_CONTROLS = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]')
+_XML_ESCAPE = re.compile(r'<!\[CDATA\[.*?(?:\]\]>|\Z)|&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)', re.S)
+
+
+def _repair_xml(s):
+    s = _INNER_DECL.sub(r'\1', s, count=1)
+    s = _XML_CONTROLS.sub('', s)
+    if '&' not in s:
+        return s
+    return _XML_ESCAPE.sub(lambda m: '&amp;' if m[0] == '&' else m[0], s)
+
+
 def _xml(text: str):
-    """容错解析微信 XML（正文里常含裸 & 等非法字符）。"""
     if not text:
         return None
     s = text.strip()
@@ -128,12 +144,50 @@ def _xml(text: str):
     try:
         return ET.fromstring(s)
     except ET.ParseError:
-        pass
-    fixed = re.sub(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)", "&amp;", s)
+        fixed = _repair_xml(s)
+    if fixed != s:
+        try:
+            return ET.fromstring(fixed)
+        except ET.ParseError:
+            pass
+    return None
+
+
+def _reply_title(content, known):
+    """Salvage only a complete outer reply title if the quoted payload is broken."""
+    s = _repair_xml(content.lstrip()[:65536])
+    if not s.startswith(('<msg>', '<msg ', '<appmsg', '<?xml ')):
+        return ''
+    if '<!DOCTYPE' in s:
+        return ''
+    parser = ET.XMLPullParser(events=('start', 'end'))
+    stack, title, subtype = [], '', ''
     try:
-        return ET.fromstring(fixed)
+        parser.feed(s)
+        for event, node in parser.read_events():
+            if event == 'start':
+                if stack in (['appmsg'], ['msg', 'appmsg']) and node.tag == 'refermsg':
+                    # Some type-49 rows omit the subtype. Match the normal parser.
+                    known = known or not subtype
+                    break
+                stack.append(node.tag)
+                if len(stack) == 1 and node.tag not in ('msg', 'appmsg'):
+                    return ''
+                if len(stack) == 2 and stack[0] == 'msg' and node.tag != 'appmsg':
+                    return ''
+            else:
+                stack.pop()
+                if stack in (['appmsg'], ['msg', 'appmsg']):
+                    if node.tag == 'title' and not len(node):
+                        title = node.text or ''
+                    if node.tag == 'type':
+                        subtype = (node.text or '').strip()
+                        known = known or subtype == '57'
+                if node.tag == 'appmsg':
+                    break
     except ET.ParseError:
-        return None
+        pass
+    return title if known else ''
 
 
 def _txt(root, path, default="") -> str:
@@ -982,6 +1036,16 @@ class Wx4Data:
             msg.update(self._describe(msg, None))
             return msg
         root = _xml(content)
+        if root is None and mtype in (49, 11001, 11002) and r['message_content'] and r['compress_content']:
+            # A stale or truncated compressed column can mask a complete appmsg.
+            for column in ('message_content', 'compress_content'):
+                other = to_text(r[column]).strip()
+                if not other or other == content or '<appmsg' not in other:
+                    continue
+                candidate = _xml(other)
+                if candidate is not None and (candidate.tag == 'appmsg' or candidate.find('appmsg') is not None):
+                    root, msg['content'], content = candidate, other, other
+                    break
         msg.update(self._describe(msg, root))
         if for_stats:
             return msg
@@ -1114,6 +1178,11 @@ class Wx4Data:
     def _describe_appmsg(self, msg: dict, out: dict, root) -> dict:
         content = msg["content"]
         if root is None:
+            raw = msg.get('raw_type')
+            known_reply = msg.get('type') == 11001 or (isinstance(raw, int) and raw >> 32 == 57)
+            if title := _reply_title(content, known_reply):
+                out.update(kind='quote', text=title, extra={'appmsg_type': 57, 'title': title})
+                return out
             plain = bool(content.strip()) and not content.lstrip().startswith('<')
             out["kind"] = "text" if plain else "other"
             out["text"] = content if plain else "[应用消息]"
@@ -1292,6 +1361,8 @@ class Wx4Data:
                 return t
             # Never surface raw media XML (which can contain CDN AES keys) in
             # the public reply metadata. Structured resource resolution follows.
+            return '[资源消息]'
+        if re.match(r'(?:<\?xml\s[^?]{1,256}\?>\s*)?<(?:msg|appmsg|img|videomsg|voicemsg|emoji)\b', rtext.lstrip()):
             return '[资源消息]'
         return rtext
 

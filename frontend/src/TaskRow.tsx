@@ -19,7 +19,7 @@ const date=(s:any)=>s?new Date(typeof s==='number'?s*1000:s.replace(' ','T')).to
 type SessionProgress = {name:string; status:string; scanned:number; count:number; total:number|null; repaired?:number; repair_total?:number; detail?:string}
 type ProgressPage = {rows:SessionProgress[]; total:number; limit:number}
 
-type ResourceSummary = Partial<Record<'available'|'missing'|'encrypted'|'unsupported'|'corrupt',number>>
+type ResourceSummary = Partial<Record<'available'|'missing'|'encrypted'|'unsupported'|'corrupt'|'image_missing'|'image_thumbnail'|'image_cached',number>>
 
 const missingResourceHelp:Record<string,string> = {
  sessions:'在电脑微信打开缺失的原图、语音或附件，等加载完成后，回会话页点「重新连接并整理微信」再导出。',
@@ -30,7 +30,10 @@ const missingResourceHelp:Record<string,string> = {
 
 function ResourceStatusHint({monthId,summary,category}:{monthId?:string;summary?:ResourceSummary;category:string}){
  const {available=0,missing=0,encrypted=0,unsupported=0,corrupt=0}=summary??{}
- const issue=!!(missing||encrypted||unsupported||corrupt)
+ const {image_missing=0,image_thumbnail=0,image_cached=0}=summary??{}
+ const photos=([['未显示',image_missing],['仅缩略图',image_thumbnail],['仅缓存图',image_cached]] as const)
+  .filter(([,count])=>count>0).map(([label,count])=>label+' '+count.toLocaleString()+' 张')
+ const issue=!!(missing||encrypted||unsupported||corrupt||photos.length)
  if (!issue&&!monthId) return null
  const counts = [['缺失',missing],['加密',encrypted],['格式不支持',unsupported],['校验失败',corrupt]] as const
  const trigger=<button type="button" aria-label={summary?'资源导出详情':'朋友圈图片缓存'}
@@ -46,7 +49,9 @@ function ResourceStatusHint({monthId,summary,category}:{monthId?:string;summary?
      <dd className={'tabular-nums '+(count?'font-medium text-amber-700 dark:text-amber-400':'text-muted-foreground')}>{count.toLocaleString()}</dd>
     </div>)}
    </dl>
+   {photos.length>0&&<p className="mt-2 text-xs leading-relaxed">图片消息 · {photos.join(' · ')}</p>}
    {issue&&<div className="mt-2.5 space-y-1.5 border-t border-border pt-2 text-muted-foreground leading-relaxed">
+    {image_cached>0&&<p>已保留可查看的缓存图。补齐原图后，可在原归档上检查增量更新。</p>}
     {!!missing&&<p>{isMac?'备份中缺少部分资源，请确认原文件和数据库位于同一份备份中。':missingResourceHelp[category]??missingResourceHelp.sessions}</p>}
     {!!encrypted&&<p>{isMac?'部分附件仍处于加密状态，需使用包含可读原件的备份。':category==='stickers'?'加密的表情可以先在微信打开，再回表情包页试试「缓存所选表情资源」。':'如果是图片加密，先在电脑微信打开一张原图，再回对应页面点「恢复图片读取」后重新导出。'}</p>}
     {!!unsupported&&<p>如已保留原文件，可以用支持该格式的软件打开。</p>}

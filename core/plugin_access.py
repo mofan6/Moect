@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import ssl
 import sys
 import tempfile
 import threading
@@ -45,6 +46,7 @@ DOWNLOAD_CHANGED = '付费插件已更新或下架，请刷新后重试。'
 OFFER_ENDED = '限免已结束或插件版本已变化，请刷新插件目录。'
 LOCKED = '请先在「插件」中激活本机或联网验证授权。'
 UNREACHABLE = '暂时连不上授权服务，请检查网络和系统时间后重试。'
+CERTIFICATE_ERROR = '无法验证授权服务的安全证书。请同步系统时间并更新系统根证书后重试。'
 REPLACED = '此设备已解绑、授权已转移或卡密已停用。插件仍保存在本机。'
 BAD_FILE = '无法读取本机授权，请重新输入原卡密。'
 
@@ -89,7 +91,6 @@ def protect_secret(value, decrypt=False, *, purpose):
 def https(host,timeout):
     if sys.platform=='darwin':
         # PyInstaller .app bundles may not have the build machine's OpenSSL CA path.
-        import ssl
         import certifi
         context=ssl.create_default_context()
         context.load_verify_locations(cafile=certifi.where())
@@ -135,8 +136,25 @@ def store_url(value):
 @contextlib.contextmanager
 def request(action, packet=None, start=0, *, revision=-1):
     # No automatic redirects, cookies, query credentials or client-side static download links.
-    connection = https(HOST, timeout=15 if action=='download' else 9)
+    timeout = 15 if action == 'download' else 9
+    connection = https(HOST, timeout=timeout)
     try:
+        # Finish TLS before sending any request. An expired local trust path
+        # can hide a valid alternate chain. Never replay a POST or merge the
+        # expired system roots into the independent trust store.
+        try:
+            connection.connect()
+        except ssl.SSLCertVerificationError as exc:
+            if getattr(exc, 'verify_code', None) != 10:  # X509_V_ERR_CERT_HAS_EXPIRED
+                raise
+            connection.close()
+            try:
+                import certifi
+                context = ssl.create_default_context(cafile=certifi.where())
+            except (ImportError, OSError) as error:
+                raise ValueError(CERTIFICATE_ERROR) from error
+            connection = http.client.HTTPSConnection(HOST, timeout=timeout, context=context)
+            connection.connect()
         headers={'Content-Type':'application/json','Accept-Encoding':'identity','User-Agent':'Moect-Plugins/1'}
         if action=='catalog' and revision>=0:
             headers['If-None-Match']=f'W/"moect-v1-{revision}"'
@@ -156,6 +174,8 @@ def request(action, packet=None, start=0, *, revision=-1):
             yield response
     except InterruptedError:
         raise
+    except ssl.SSLCertVerificationError as exc:
+        raise ValueError(CERTIFICATE_ERROR) from exc
     except (OSError, http.client.HTTPException) as exc:
         raise ValueError(UNREACHABLE) from exc
     finally:

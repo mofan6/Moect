@@ -12,6 +12,24 @@ UNAVAILABLE = '待补的本地附件已变化，请重新核对后再更新。'
 FAILURES = ('missing', 'encrypted', 'corrupt', 'unsupported')
 
 
+def photo_gap(message):
+    """Classify one image message separately from the count of attachment files."""
+    if message.get('kind') != 'image':
+        return None
+    thumb = False
+    for item in message.get('resources', ()):
+        if item.get('status') != 'available' or item.get('kind') != 'image':
+            continue
+        if item.get('role') == 'main':
+            return 'image_cached' if item.get('quality') == 'cached' else None
+        thumb |= item.get('role') == 'thumbnail'
+    if thumb:
+        return 'image_thumbnail'
+    if message.get('resource_status') in FAILURES:
+        return 'image_missing'
+    return None
+
+
 def gap(message):
     forward = message.get('forward')
     if forward:
@@ -19,6 +37,8 @@ def gap(message):
         if 'json' in forward:
             return forward.get('gaps', True)
         return any(map(gap, forward.get('messages', ())))
+    if message.get('kind') == 'image':
+        return bool(photo_gap(message))
     return (message.get('kind') in ('image','emoji','voice','video','file')
             and message.get('resource_status') in FAILURES
             and not any(r.get('role')=='main' and r.get('status')=='available'
@@ -129,7 +149,7 @@ def _improves_image(folder, old, found):
     """Only replace a visible thumbnail when the local candidate is actually larger."""
     from .resources import image_area
     for resource in old.get('resources', ()):
-        if resource.get('role') != 'thumbnail' or resource.get('status') != 'available':
+        if (resource.get('role') != 'thumbnail' and resource.get('quality') != 'cached') or resource.get('status') != 'available':
             continue
         name = resource['path']
         if (not isinstance(name,str) or not name or any(c in name for c in '\\:\0')
@@ -147,8 +167,14 @@ def _improves_image(folder, old, found):
 def _replacement(row, found, prefix, summary):
     # Each old attachment was counted separately. A missing main is counted
     # once more, including when the old message already displayed a thumbnail.
+    # Older manifests do not have per-message image counts.
+    category = photo_gap(row)
+    if category and summary.get(category):
+        summary[category] -= 1
+        if not summary[category]:
+            del summary[category]
     statuses = [r['status'] for r in row.pop('resources', ())]
-    if row['resource_status'] == 'missing':
+    if row.get('resource_status') == 'missing':
         statuses.append('missing')
     for status in statuses:
         if not summary.get(status):
@@ -156,7 +182,7 @@ def _replacement(row, found, prefix, summary):
         summary[status] -= 1
     for resource in found['resources']:
         resource['path'] = prefix + resource['path']
-    patch = {k:found[k] for k in ('resources', 'resource_notice') if k in found}
+    patch = {k:found[k] for k in ('resources', 'resource_status', 'resource_notice') if k in found}
     if found['kind'] == 'voice' and found['extra'].get('voice_transcript_source'):
         patch.update(text=found['text'], extra=found['extra'])
     return patch
@@ -227,8 +253,15 @@ def watch_history(source, path, view, store, *, expected=None, prefix='', progre
                 continue
             if applying and target not in expected:
                 continue
-            found = store.enrich(child, depth=len(trail), repair=True)
-            if images_only and not applying and found and not _improves_image(folder or path.parent, old, found):
+            # A first readable thumbnail can fill an empty image slot. Never
+            # discard a retained file, nor offer the same thumbnail twice.
+            blank = (not trail and old.get('kind') == 'image' and not old.get('resources')
+                     and old.get('resource_status') == 'missing')
+            found = store.enrich(child, depth=len(trail), repair=True, fill_blank=blank)
+            # Keep looking for a better display copy as well as the full photo.
+            if (not applying and found
+                    and (images_only or photo_gap(found) == 'image_cached' or photo_gap(old) == 'image_cached')
+                    and not _improves_image(folder or path.parent, old, found)):
                 continue
             if found:
                 # Text-only voice repairs use the original audio stamp, with no exported file.

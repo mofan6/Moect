@@ -1227,7 +1227,7 @@ class Plugins:
         except ValueError as exc:
             error = str(exc) if str(exc) in (INVALID, NETWORK, NO_SPACE, FOREIGN, WITHDRAWN, CHANGED, CHECK_FAILED,
                                              INCOMPATIBLE, ARCHITECTURE, LOCKED, UNREACHABLE, plus.access.OFFER_ENDED,
-                                             plus.access.DOWNLOAD_CHANGED) else INVALID
+                                             plus.access.DOWNLOAD_CHANGED, plus.access.CERTIFICATE_ERROR) else INVALID
         except Exception:
             error = NETWORK if item['phase'] == 'downloading' else '插件操作失败，请检查压缩包、磁盘空间及目录权限。'
         finally:

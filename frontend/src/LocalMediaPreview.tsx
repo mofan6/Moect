@@ -87,7 +87,7 @@ export function LocalMediaPreview({ hint, onRefresh, refreshing=false }: { hint:
           {result.notice}
         </p>
       )}
-      {result && !result.url && (
+      {result && (!result.url || result.retryable) && (
         <Button
           variant="ghost"
           size="sm"
